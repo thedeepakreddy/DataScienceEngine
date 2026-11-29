@@ -3,7 +3,7 @@
 [![CI](https://github.com/thedeepakreddy/DataScienceEngine/actions/workflows/ci.yml/badge.svg)](https://github.com/thedeepakreddy/DataScienceEngine/actions/workflows/ci.yml)
 ![Python 3.13](https://img.shields.io/badge/python-3.13-blue)
 ![FastAPI](https://img.shields.io/badge/API-FastAPI-009688)
-![License: MIT](https://img.shields.io/badge/license-MIT-green)
+![License: BUSL-1.1](https://img.shields.io/badge/license-BUSL--1.1-blue)
 
 > A complete, self-hosted **data science and machine learning engine** behind one HTTP API.
 > Upload a dataset, then ask for a statistical test, a causal estimate, an AutoML model, a
@@ -411,4 +411,9 @@ python scripts/gen_contract.py              # CI checks this with --check
 
 ## License
 
-[MIT](LICENSE) © 2026 Gorisi Deepak Reddy
+The engine is **source available** under the [Business Source License 1.1](LICENSE) (BUSL-1.1), © 2026 Gorisi Deepak Reddy.
+
+- **You may** read, copy, modify and redistribute it, use it for learning, testing and development, and use it in production, including inside your own products and for your own organisation.
+- **You may not** offer it (or a modified version, or a product whose main value is its functionality) to others as a hosted, managed or embedded data science, analytics or machine-learning service without a commercial license. Ask at thedeepakreddy1@gmail.com.
+- **It becomes open source:** each version switches to the GNU Affero General Public License v3.0 four years after it is published.
+- Versions published before 29 November 2026 were released under the MIT License and stay under it.
