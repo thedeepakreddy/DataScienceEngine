@@ -34,7 +34,7 @@ SERVICE = ROOT
 FILES = ["Dockerfile", "requirements.txt", "main.py", "stats_engine.py", "model_extras.py", "forecasting.py", "monitoring.py"]
 
 README = """---
-title: AskDeepakAI Engine
+title: Data Science Engine
 emoji: 📊
 colorFrom: indigo
 colorTo: purple
@@ -44,7 +44,7 @@ pinned: false
 short_description: Open data science and ML engine as a JSON API
 ---
 
-# AskDeepakAI Engine
+# Data Science Engine
 
 The data science engine from [{repo}](https://github.com/{repo}):
 statistics, causal inference, experiments, AutoML, forecasting, clustering,

@@ -27,7 +27,7 @@ jobs:
       - name: Cache text models
         uses: actions/cache@v4
         with:
-          path: ~/.cache/askdeepakai-models
+          path: ~/.cache/data-science-engine-models
           key: text-models-${{ hashFiles('engine/text_models.py') }}
 
       - name: Download text models

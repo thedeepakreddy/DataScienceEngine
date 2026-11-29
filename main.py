@@ -1,5 +1,5 @@
 """
-AskDeepakAI MLOps Service
+Data Science Engine (the studio's analysis service)
 --------------------------
 Real, honest model training. Every number returned by this service comes from
 an actually-fitted scikit-learn / XGBoost estimator evaluated on a held-out
@@ -96,7 +96,7 @@ class LabelEncodedClassifier(BaseEstimator, ClassifierMixin):
     def feature_importances_(self):
         return self.base_estimator.feature_importances_
 
-app = FastAPI(title="AskDeepakAI MLOps Service")
+app = FastAPI(title="Data Science Engine")
 
 # Engine v2: datasets on Parquet/DuckDB, the capability registry, jobs, and the
 # token check (ENGINE_TOKEN). Every v1 endpoint below keeps working unchanged.

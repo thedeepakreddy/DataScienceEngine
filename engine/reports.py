@@ -108,7 +108,7 @@ def methods(run: dict[str, Any], result: dict[str, Any] | None) -> dict[str, Any
     detail = _detail(cap, result or {})
     if detail:
         parts.append(detail)
-    parts.append(f"It was computed with AskDeepakAI Engine {man.get('engineVersion', '2')} on Python {man.get('python', '3')} ({used}) "
+    parts.append(f"It was computed with Data Science Engine {man.get('engineVersion', '2')} on Python {man.get('python', '3')} ({used}) "
                  f"with random seed {run['seed']}; the full parameters have fingerprint {run['paramsFingerprint'][:12]}, so re-running with the "
                  "same data, parameters and seed reproduces the result.")
     for note in (result or {}).get("notes", [])[:5]:
@@ -133,7 +133,7 @@ def notebook(run: dict[str, Any], result: dict[str, Any] | None, engine_url: str
     cells = [
         md(f"# Reproduce run `{run['id']}`: {REGISTRY[run['capability']].title if run['capability'] in REGISTRY else run['capability']}\n\n"
            f"Recorded {run.get('startedAt')} · engine {man.get('engineVersion')} · seed {run['seed']}.\n\n"
-           "This notebook sends the same request to an AskDeepakAI engine and checks that the answer matches the recorded one."),
+           "This notebook sends the same request to a Data Science Engine and checks that the answer matches the recorded one."),
         code("import json, os, requests\n\n"
              f"ENGINE = os.environ.get('ENGINE_URL', {engine_url!r})\n"
              "HEADERS = {'X-Engine-Token': os.environ['ENGINE_TOKEN']} if os.environ.get('ENGINE_TOKEN') else {}\n"
@@ -174,4 +174,4 @@ def notebook(run: dict[str, Any], result: dict[str, Any] | None, engine_url: str
     ]
     return {"nbformat": 4, "nbformat_minor": 5, "cells": cells,
             "metadata": {"kernelspec": {"name": "python3", "display_name": "Python 3", "language": "python"},
-                         "language_info": {"name": "python"}, "askdeepakai": {"runId": run["id"], "manifest": man}}}
+                         "language_info": {"name": "python"}, "data_science_engine": {"runId": run["id"], "manifest": man}}}

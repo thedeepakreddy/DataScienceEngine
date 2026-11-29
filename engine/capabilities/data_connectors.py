@@ -130,7 +130,7 @@ def _records(body: Any, path: str | None) -> list[dict[str, Any]]:
 def from_api(ctx, p: ApiParams):
     if urllib.parse.urlparse(p.url).scheme not in ("https", "http"):
         raise EngineError("Use an http(s) address.")
-    headers = {"Accept": "application/json", "User-Agent": "AskDeepakAI-engine"}
+    headers = {"Accept": "application/json", "User-Agent": "DataScienceEngine"}
     query: dict[str, Any] = {}
     auth = None
     if p.auth != "none" and p.auth != "basic" and not p.api_key:

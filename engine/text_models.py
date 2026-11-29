@@ -58,7 +58,7 @@ DEFAULTS = {"embedding": "minilm-en", "sentiment": "roberta-sentiment", "zero_sh
 
 
 def model_dir() -> Path:
-    return Path(os.environ.get("ENGINE_MODEL_DIR") or Path.home() / ".cache" / "askdeepakai-models")
+    return Path(os.environ.get("ENGINE_MODEL_DIR") or Path.home() / ".cache" / "data-science-engine-models")
 
 
 def local_path(m: TextModel) -> Path:

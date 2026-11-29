@@ -142,8 +142,8 @@ class GCSStorage:  # pragma: no cover - needs Google Cloud credentials
 
 
 def make_storage(uri: str | None = None) -> Storage:
-    uri = uri or os.environ.get("ENGINE_STORAGE") or os.path.join(tempfile.gettempdir(), "askdeepakai-engine")
+    uri = uri or os.environ.get("ENGINE_STORAGE") or os.path.join(tempfile.gettempdir(), "data-science-engine")
     if uri.startswith("gs://"):
         bucket, _, prefix = uri[5:].partition("/")
-        return GCSStorage(bucket, prefix, os.path.join(tempfile.gettempdir(), "askdeepakai-engine-cache"))
+        return GCSStorage(bucket, prefix, os.path.join(tempfile.gettempdir(), "data-science-engine-cache"))
     return LocalStorage(uri)

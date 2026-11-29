@@ -33,7 +33,7 @@ def test_notebook_export_is_valid_and_runnable_shape(client):
     r = client.get(f"/v2/runs/{run_id}/notebook")
     assert r.status_code == 200 and r.headers["content-type"].startswith("application/x-ipynb+json")
     nb = json.loads(r.content)
-    assert nb["nbformat"] == 4 and nb["metadata"]["askdeepakai"]["runId"] == run_id
+    assert nb["nbformat"] == 4 and nb["metadata"]["data_science_engine"]["runId"] == run_id
     code = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
     compile(code, "notebook", "exec")  # every cell is valid Python
     assert ds in code and "/v2/run/stats.compare" in code and "'seed': 42" in code
