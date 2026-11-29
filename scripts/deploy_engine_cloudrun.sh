@@ -3,8 +3,8 @@
 # a generated API token in Secret Manager, a $5 budget alert, then the service itself.
 #
 # Run it in Google Cloud Shell (already logged in to gcloud):
-#   git clone https://github.com/thedeepakreddy/data-science-engine.git
-#   cd data-science-engine && bash scripts/deploy_engine_cloudrun.sh
+#   git clone https://github.com/thedeepakreddy/DataScienceEngine.git
+#   cd DataScienceEngine && bash scripts/deploy_engine_cloudrun.sh
 #
 # It is safe to run again: every step reuses what already exists. To redeploy after a code
 # change: git pull && PROJECT_ID=<project> bash scripts/deploy_engine_cloudrun.sh

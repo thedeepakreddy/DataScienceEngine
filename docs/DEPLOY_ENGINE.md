@@ -53,8 +53,8 @@ In [Google Cloud Shell](https://shell.cloud.google.com), which is already
 logged in to `gcloud`, run:
 
 ```bash
-git clone https://github.com/thedeepakreddy/data-science-engine.git
-cd data-science-engine && bash scripts/deploy_engine_cloudrun.sh
+git clone https://github.com/thedeepakreddy/DataScienceEngine.git
+cd DataScienceEngine && bash scripts/deploy_engine_cloudrun.sh
 ```
 
 The script does steps 1–5 below:

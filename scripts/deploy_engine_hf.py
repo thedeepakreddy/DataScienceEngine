@@ -66,7 +66,7 @@ def check(url: str, token: str | None = None) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--space", default="askdeepakai-engine")
-    ap.add_argument("--repo", default="thedeepakreddy/data-science-engine")
+    ap.add_argument("--repo", default="thedeepakreddy/DataScienceEngine")
     ap.add_argument("--no-wait", action="store_true")
     args = ap.parse_args()
 
