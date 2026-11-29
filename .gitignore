@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+*.joblib
+.pytest_cache/
+.ruff_cache/
+.env*
+.DS_Store
+# Engine token written by scripts/deploy_engine_hf.py
+.engine-token
+*.log

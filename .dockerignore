@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+*.joblib
+tests/
+requirements-dev.txt
+ruff.toml
+.git/
+docs/
+clients/
+scripts/
