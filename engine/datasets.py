@@ -77,9 +77,13 @@ def _csv_text_overrides(con, path: str, delim: str) -> str:
 
 
 class Datasets:
-    def __init__(self, storage: Storage) -> None:
+    def __init__(self, storage: Storage, quota_bytes: int | None = None) -> None:
         self.storage = storage
+        self.quota_bytes = quota_bytes
         self._lock = threading.Lock()
+
+    def used_bytes(self) -> int:
+        return sum(int(m.get("bytes") or 0) for m in self.list())
 
     # ---- keys ----
     @staticmethod
@@ -163,6 +167,10 @@ class Datasets:
             ds_id = "ds_" + digest.hexdigest()[:24]
             with self._lock:
                 if not self.storage.exists(self._meta_key(ds_id)):
+                    size = os.path.getsize(parquet_path)
+                    if self.quota_bytes is not None and self.used_bytes() + size > self.quota_bytes:
+                        raise EngineError(f"This workspace's storage is full ({self.quota_bytes // (1024 * 1024)} MB). "
+                                          "Delete datasets you no longer need, then try again.", 413, "quota_exceeded")
                     self.storage.put_file(self._data_key(ds_id), parquet_path)
                     con = duckdb.connect()
                     schema = con.execute(f"DESCRIBE SELECT * FROM read_parquet({_lit(parquet_path)})").fetchall()

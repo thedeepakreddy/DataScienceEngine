@@ -91,7 +91,7 @@ def main() -> int:
     print(f"Space {repo_id} → {host}")
     api.create_repo(repo_id, repo_type="space", space_sdk="docker", exist_ok=True, private=False)
     api.add_space_secret(repo_id, "ENGINE_TOKEN", token)
-    for key, value in {"ENGINE_LOG_FORMAT": "json", "ENGINE_JOB_WORKERS": "2"}.items():
+    for key, value in {"ENGINE_LOG_FORMAT": "json", "ENGINE_JOB_WORKERS": "2", "ENGINE_REQUIRE_TENANT": "1"}.items():
         api.add_space_variable(repo_id, key, value)
 
     with tempfile.TemporaryDirectory() as tmp:

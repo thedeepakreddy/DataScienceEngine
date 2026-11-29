@@ -202,6 +202,9 @@ and optionally `X-Engine-User` to name the caller in the audit log.
 | `ENGINE_MODEL_DIR` | `~/.cache/askdeepakai-models` | Where the text models live (`/app/models` in the image). |
 | `ENGINE_TEXT_THREADS` | CPU count | Threads for text-model inference. |
 | `ENGINE_ALLOW_PRIVATE_NETWORK` | 0 | 1 = connectors may reach private addresses (local development only). |
+| `ENGINE_REQUIRE_TENANT` | 0 | 1 = every `/v2` request must name its workspace in `X-Engine-Tenant` (the deploy script sets it). Each workspace's datasets, models, runs, jobs, schedules and audit log are stored apart. |
+| `ENGINE_TENANT_MAX_MB` | none | Storage quota per workspace (the deploy script sets 1024). |
+| `ENGINE_ANON_TTL_DAYS` | 30 | Workspaces named `anon-…` are erased after this many days without activity (0 = never). |
 
 ## Running locally
 

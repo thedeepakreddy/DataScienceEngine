@@ -31,6 +31,42 @@ def _state():
     return api.state
 
 
+def _engine():
+    from . import api
+
+    return api.engine
+
+
+def _index_schedules() -> None:
+    """Marks the current tenant as having schedules, so ticks know whose to check."""
+    from .tenancy import current_tenant
+
+    _engine().base.put(f"schedule-index/{current_tenant() or '_root'}", b"1")
+
+
+def tick_all(now: float | None = None) -> list[dict[str, Any]]:
+    """Runs every tenant's due schedules, each as its own tenant, then erases idle anonymous workspaces."""
+    from .tenancy import tenant_scope
+
+    eng = _engine()
+    fired: list[dict[str, Any]] = []
+    keys = eng.base.list("schedule-index")
+    if "schedule-index/_root" not in keys:  # schedules saved before workspaces existed
+        keys.insert(0, "schedule-index/_root")
+    for key in keys:
+        name = key.rsplit("/", 1)[-1]
+        tenant = None if name == "_root" else name
+        with tenant_scope(tenant):
+            st = eng.get(tenant)
+            if not st.schedules.list():
+                if tenant:
+                    eng.base.delete(key)
+                continue
+            fired += [dict(f, tenant=tenant) if tenant else f for f in st.schedules.tick(now)]
+    eng.purge_inactive()
+    return fired
+
+
 def resolve_model(store: ModelStore, ref: str) -> str:
     """mdl_… ids pass through; `name`, `name@production`, `name@staging`, `name@latest` or `name@v3` are looked up."""
     if ref.startswith("mdl_"):
@@ -448,7 +484,9 @@ def create_schedule(body: ScheduleBody) -> dict[str, Any]:
     sched = {"id": "sch_" + uuid.uuid4().hex[:12], "name": body.name, "steps": [s.model_dump() for s in body.steps], "seed": body.seed,
              "experiment": body.experiment, "everyMinutes": body.every_minutes, "enabled": body.enabled, "createdAt": now_iso(),
              "nextRunAt": body.start_at or now + body.every_minutes * 60}
-    return _state().schedules.save(sched)
+    saved = _state().schedules.save(sched)
+    _index_schedules()
+    return saved
 
 
 @router.get("/schedules")
@@ -487,18 +525,29 @@ def tick(wait: bool = False) -> dict[str, Any]:
     scaled-to-zero Cloud Run service has no background thread running between requests.
     With wait=true the request stays open until the started runs finish, so Cloud Run keeps
     the CPU allocated to them (it throttles CPU outside requests by default)."""
+    from .tenancy import current_tenant
+
     st = _state()
-    started = st.schedules.tick()
+    # A caller with a workspace runs its own schedules; the scheduler itself (no workspace) runs everyone's.
+    started = st.schedules.tick() if current_tenant() else tick_all()
     if wait and started:
         deadline = time.monotonic() + float(os.environ.get("ENGINE_TICK_WAIT_S", "840"))
         pending = {s["job"] for s in started}
         while pending and time.monotonic() < deadline:
-            pending = {j for j in pending if st.jobs.get(j)["status"] not in ("done", "failed", "cancelled")}
+            pending = {j for j in pending if _job_status(started, j) not in ("done", "failed", "cancelled")}
             if pending:
                 time.sleep(0.5)
         for s in started:
-            s["status"] = st.jobs.get(s["job"])["status"]
+            s["status"] = _job_status(started, s["job"])
     return {"started": started}
+
+
+def _job_status(started: list[dict[str, Any]], job_id: str) -> str:
+    from .tenancy import tenant_scope
+
+    tenant = next((s.get("tenant") for s in started if s["job"] == job_id), None)
+    with tenant_scope(tenant):
+        return _state().jobs.get(job_id)["status"]
 
 
 # ---------------------------------------------------------------- direct-to-storage uploads
@@ -532,7 +581,7 @@ def upload_url(body: UploadUrlBody) -> dict[str, Any]:
 def scheduler_loop(stop: threading.Event, every_s: float = 30) -> None:
     while not stop.wait(every_s):
         try:
-            _state().schedules.tick()
+            tick_all()
         except Exception:  # noqa: BLE001 - the loop must survive a bad schedule
             import logging
 

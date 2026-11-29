@@ -8,6 +8,7 @@ the same question twice returns the saved answer.
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -25,9 +26,10 @@ log = logging.getLogger("engine.jobs")
 
 
 class Jobs:
-    def __init__(self, storage: Storage, workers: int | None = None) -> None:
+    def __init__(self, storage: Storage, workers: int | None = None, pool: ThreadPoolExecutor | None = None) -> None:
         self.storage = storage
-        self.pool = ThreadPoolExecutor(max_workers=workers or int(os.environ.get("ENGINE_JOB_WORKERS", "2")), thread_name_prefix="engine-job")
+        # Tenants share one worker pool, so the number of jobs running at once stays bounded.
+        self.pool = pool or ThreadPoolExecutor(max_workers=workers or int(os.environ.get("ENGINE_JOB_WORKERS", "2")), thread_name_prefix="engine-job")
         self._jobs: dict[str, dict[str, Any]] = {}
         self._cancel: dict[str, threading.Event] = {}
         self._lock = threading.Lock()
@@ -89,7 +91,8 @@ class Jobs:
             self._save(self.public(job))
             log.info("job %s %s: %s", job_id, job["status"], kind)
 
-        self.pool.submit(run)
+        # The job runs with the caller's context, so it reads and writes the tenant that started it.
+        self.pool.submit(contextvars.copy_context().run, run)
         return self.public(job)
 
     @staticmethod
@@ -121,6 +124,13 @@ class Jobs:
                     self._jobs[job_id].update(status="cancelled", message="Cancelled", finishedAt=now_iso())
                     self._save(self.public(self._jobs[job_id]))
         return self.get(job_id)
+
+    def cancel_all(self) -> None:
+        """Stops every queued or running job of this store (used when a tenant is erased)."""
+        with self._lock:
+            for job_id, ev in self._cancel.items():
+                if self._jobs.get(job_id, {}).get("status") in ("queued", "running"):
+                    ev.set()
 
     def list(self, limit: int = 50) -> list[dict[str, Any]]:
         out = []

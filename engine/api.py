@@ -25,16 +25,32 @@ from .jobs import Jobs
 from .models import ModelStore
 from .registry import REGISTRY, Context, cache_key, execute, get, parse_params
 from .storage import make_storage
+from .tenancy import (
+    TENANT_FREE_PATHS,
+    TENANT_HEADER,
+    TENANT_ROOT,
+    LastSeen,
+    PrefixedStorage,
+    anon_ttl_days,
+    current_tenant,
+    require_tenant,
+    tenant_quota_bytes,
+    tenant_scope,
+    valid_tenant,
+)
 from .tracking import AuditLog, Runs
 
 log = logging.getLogger("engine")
 
 
 class EngineState:
-    def __init__(self, storage_uri: str | None = None) -> None:
-        self.storage = make_storage(storage_uri)
-        self.datasets = Datasets(self.storage)
-        self.jobs = Jobs(self.storage)
+    """One tenant's engine: its datasets, jobs, models, runs, audit log and schedules."""
+
+    def __init__(self, storage, pool=None, tenant: str | None = None) -> None:
+        self.storage = storage
+        self.tenant = tenant
+        self.datasets = Datasets(self.storage, tenant_quota_bytes() if tenant else None)
+        self.jobs = Jobs(self.storage, pool=pool)
         self.models = ModelStore(self.storage)
         self.runs = Runs(self.storage)
         self.audit = AuditLog(self.storage)
@@ -43,14 +59,76 @@ class EngineState:
         self.schedules = Schedules(self.storage)
 
 
-state = EngineState()
+class Engine:
+    """All tenants on one storage: each gets an EngineState over its own prefix, sharing one job pool."""
+
+    def __init__(self, storage_uri: str | None = None) -> None:
+        self.base = make_storage(storage_uri)
+        self.root = EngineState(self.base)
+        self.pool = self.root.jobs.pool
+        self.seen = LastSeen(self.base)
+        self._tenants: dict[str, EngineState] = {}
+        self._lock = threading.Lock()
+        self._last_purge = 0.0
+
+    def get(self, tenant: str | None) -> EngineState:
+        if not tenant:
+            return self.root
+        with self._lock:
+            st = self._tenants.get(tenant)
+            if st is None:
+                st = self._tenants[tenant] = EngineState(PrefixedStorage(self.base, f"{TENANT_ROOT}/{tenant}"), self.pool, tenant)
+            return st
+
+    def tenants(self) -> list[str]:
+        """Every tenant that has stored anything, from the activity index."""
+        return sorted(self.seen.all())
+
+    def erase(self, tenant: str) -> int:
+        """Deletes everything a tenant ever stored. Returns the number of files removed."""
+        st = self.get(tenant)
+        st.jobs.cancel_all()
+        keys = self.base.list(f"{TENANT_ROOT}/{tenant}")
+        for key in keys:
+            self.base.delete(key)
+        self.seen.forget(tenant)
+        with self._lock:
+            self._tenants.pop(tenant, None)
+        return len(keys)
+
+    def purge_inactive(self, now: float | None = None) -> list[str]:
+        """Erases anonymous (`anon-…`) workspaces idle for longer than ENGINE_ANON_TTL_DAYS."""
+        days = anon_ttl_days()
+        if days <= 0:
+            return []
+        if now is None:  # the scheduler: at most once an hour
+            if time.time() - self._last_purge < 3600:
+                return []
+            self._last_purge = time.time()
+        cutoff = (now or time.time()) - days * 86400
+        gone = [t for t, seen in self.seen.all().items() if t.startswith("anon-") and seen < cutoff]
+        for t in gone:
+            self.erase(t)
+            log.info("erased inactive anonymous workspace %s", t)
+        return gone
 
 
-def configure(storage_uri: str | None = None) -> EngineState:
+class _CurrentState:
+    """`state` is the current request's tenant: every `state.x` looks it up afresh."""
+
+    def __getattr__(self, name: str):
+        return getattr(engine.get(current_tenant()), name)
+
+
+engine = Engine()
+state = _CurrentState()
+
+
+def configure(storage_uri: str | None = None) -> Engine:
     """Points the engine at a storage location (tests use a temporary folder)."""
-    global state
-    state = EngineState(storage_uri)
-    return state
+    global engine
+    engine = Engine(storage_uri)
+    return engine
 
 
 def load_capabilities() -> None:
@@ -78,6 +156,32 @@ class TokenMiddleware(BaseHTTPMiddleware):
             if not hmac.compare_digest(sent.encode(), token.encode()):
                 return JSONResponse({"detail": "Missing or wrong engine token.", "code": "unauthorized"}, status_code=401)
         return await call_next(request)
+
+
+class TenantMiddleware:
+    """Reads X-Engine-Tenant and runs the request as that tenant (pure ASGI, so the
+    context variable reaches the endpoint, its threadpool and any job it starts)."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        raw = next((v.decode("latin-1") for k, v in scope.get("headers", []) if k.decode("latin-1").lower() == TENANT_HEADER), None)
+        path = scope.get("path", "")
+        try:
+            tenant = valid_tenant(raw.strip() if raw else None)
+        except EngineError as err:
+            return await JSONResponse({"detail": err.message, "code": err.code}, status_code=err.status)(scope, receive, send)
+        if tenant is None and require_tenant() and path.startswith("/v2") and path not in TENANT_FREE_PATHS \
+                and scope.get("method") != "OPTIONS":
+            return await JSONResponse({"detail": "This engine keeps every workspace separate: send X-Engine-Tenant.",
+                                       "code": "tenant_required"}, status_code=400)(scope, receive, send)
+        if tenant and path.startswith("/v2"):
+            engine.seen.touch(tenant)
+        with tenant_scope(tenant):
+            return await self.app(scope, receive, send)
 
 
 class AuditMiddleware(BaseHTTPMiddleware):
@@ -114,6 +218,7 @@ def info() -> dict[str, Any]:
         "engineVersion": ENGINE_VERSION, "libraries": library_versions(), "storage": state.storage.kind,
         "capabilities": len(REGISTRY), "areas": sorted({c.area for c in REGISTRY.values()}),
         "maxUploadMb": round(MAX_UPLOAD_BYTES / 1024 / 1024),
+        "tenant": current_tenant(), "tenantRequired": require_tenant(),
     }
 
 
@@ -277,6 +382,31 @@ def run(name: str, body: RunBody) -> dict[str, Any]:
     return {"status": "done", "cached": False, "result": result, "runId": run_record["id"]}
 
 
+# ---- the caller's workspace ----
+@router.get("/tenant")
+def tenant_info() -> dict[str, Any]:
+    """The current workspace: what it holds and how much of its storage quota is used."""
+    st = state
+    quota = st.datasets.quota_bytes
+    used = st.datasets.used_bytes()
+    return {"tenant": current_tenant(), "datasets": len(st.datasets.list()), "models": len(st.models.list()),
+            "runs": sum(1 for k in st.storage.list("runs") if k.endswith("/run.json")), "schedules": len(st.schedules.list()), "bytesUsed": used,
+            "bytesQuota": quota, "anonymousRetentionDays": anon_ttl_days() if (current_tenant() or "").startswith("anon-") else None}
+
+
+@router.delete("/tenant")
+def erase_tenant() -> dict[str, Any]:
+    """Erases everything this workspace stored: datasets, models, runs, results, schedules and its audit log.
+    Cannot be undone. Refused for the shared legacy space (no X-Engine-Tenant)."""
+    tenant = current_tenant()
+    if not tenant:
+        raise EngineError("Name the workspace to erase with X-Engine-Tenant.", 400, "tenant_required")
+    removed = engine.erase(tenant)
+    engine.base.delete(f"schedule-index/{tenant}")
+    log.info("erased workspace %s (%d files)", tenant, removed)
+    return {"erased": tenant, "files": removed}
+
+
 # ---- jobs ----
 @router.get("/jobs")
 def list_jobs(limit: int = 50) -> list[dict[str, Any]]:
@@ -336,7 +466,8 @@ def mount(app) -> None:
     load_capabilities()
     log.info("engine %s ready: %d capabilities, storage %s", ENGINE_VERSION, len(REGISTRY), state.storage.kind)
     app.add_middleware(TokenMiddleware)
-    app.add_middleware(AuditMiddleware)  # outermost, so rejected requests are recorded too
+    app.add_middleware(AuditMiddleware)  # outside the token check, so rejected requests are recorded too
+    app.add_middleware(TenantMiddleware)  # outermost, so the audit entry lands in the caller's own log
     app.add_exception_handler(EngineError, engine_error_response)
     app.include_router(router)
     app.include_router(mlops_router)

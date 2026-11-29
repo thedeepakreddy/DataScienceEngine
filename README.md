@@ -23,6 +23,7 @@ service or an AI agent.
 - [What it can do](#what-it-can-do)
 - [Quick start (5 minutes)](#quick-start-5-minutes)
 - [How it works](#how-it-works)
+- [Multi-tenant workspaces](#multi-tenant-workspaces)
 - [Using it from your own project](#using-it-from-your-own-project)
 - [The API](#the-api)
 - [Trust: how results are checked](#trust-how-results-are-checked)
@@ -44,8 +45,9 @@ service or an AI agent.
 | **Machine learning** | AutoML over 12+ model families (linear, elastic net, k-NN, SVM, naive Bayes, random forest, extra trees, histogram gradient boosting, **XGBoost**, **LightGBM**, **CatBoost**, neural net), tuned by **Optuna** on a time budget, with a stacked ensemble, SHAP explanations, conformal prediction intervals, fairness checks and a model registry. |
 | **Big data** | Datasets are stored once as Parquet and queried with **DuckDB**, so they don't have to fit in memory. Tested on 5 million rows. |
 | **Reproducible** | Every result carries a manifest: engine and library versions, data fingerprint, parameters, seed and timings. Any run can be exported as a methods section or a Jupyter notebook that re-checks it. |
+| **Multi-tenant** | Every user or company gets a fully separate workspace (`X-Engine-Tenant`): datasets, models, runs, jobs, schedules and audit log are stored apart, with quotas, one-call erase and automatic expiry of anonymous workspaces. |
 | **Production ready** | Token auth, background jobs with progress and cancel, result cache, audit log, structured logs, schedules, typed errors, Docker image, one-command deploy to Google Cloud Run (free tier) or Hugging Face Spaces. |
-| **Tested** | 197 tests, including checks against published reference results (R, SciPy, statsmodels, lifelines). |
+| **Tested** | 207 tests, including checks against published reference results (R, SciPy, statsmodels, lifelines). |
 
 ---
 
@@ -181,6 +183,34 @@ your app ──HTTP──▶│ token check → audit log → /v2 router        
 
 ---
 
+## Multi-tenant workspaces
+
+One engine can safely serve many users or many companies. The caller (normally your
+app's backend, which holds the engine token) names the workspace in a header:
+
+```bash
+curl -H "X-Engine-Token: …" -H "X-Engine-Tenant: org-acme" http://localhost:8000/v2/datasets
+```
+
+- Everything a workspace creates (datasets, models, runs, jobs, cached results,
+  schedules and its audit log) is stored under its own prefix. Another workspace
+  can't list, read, use, change or delete it. Background jobs and scheduled runs
+  carry their workspace with them.
+- `ENGINE_REQUIRE_TENANT=1` refuses `/v2` requests that don't name a workspace
+  (the deploy scripts set it). Without it, such requests use a shared default space.
+- `GET /v2/tenant` shows what a workspace holds and its quota; `DELETE /v2/tenant`
+  erases all of it (for "delete my data" requests).
+- `ENGINE_TENANT_MAX_MB` sets a storage quota per workspace. Workspaces whose id
+  starts with `anon-` are erased after `ENGINE_ANON_TTL_DAYS` (default 30) without use.
+- Ids are 3–64 letters, digits, `-` or `_`. Use opaque ids (for example a keyed hash
+  of the user or company), not email addresses.
+- From the engine's own Cloud Storage bucket, a workspace can only import files it uploaded itself.
+
+The isolation is covered by `tests/test_v2_tenancy.py`. Data Science Studio uses this:
+its server derives each visitor's workspace from a signed session or a single sign-on login.
+
+---
+
 ## Using it from your own project
 
 The engine is just HTTP, so any language works. Two helpers are included:
@@ -228,6 +258,7 @@ Full, interactive reference: `GET /docs` (Swagger) or `GET /openapi.json` on a r
 | Models | `GET /v2/models` · `GET /v2/models/{ref}` · `PATCH` / `DELETE /v2/models/{id}` · `POST /v2/models/{ref}/predict` · `GET /v2/models/{ref}/card` · `GET /v2/models/{ref}/monitoring` · `GET /v2/models/{ref}/download` |
 | Runs and experiments | `GET /v2/runs` · `GET /v2/runs/{id}` · `POST /v2/runs/compare` · `GET /v2/experiments` · `GET /v2/runs/{id}/methods` · `GET /v2/runs/{id}/notebook` |
 | Automation | `POST /v2/pipelines/run` · `POST`/`GET`/`PATCH`/`DELETE /v2/schedules` · `POST /v2/schedules/tick` |
+| Workspace | `GET /v2/tenant` · `DELETE /v2/tenant` (erase everything) |
 | Governance | `GET /v2/audit` |
 
 `{ref}` is a model ID, a name (latest version), `name@v3`, `name@staging` or `name@production`.
@@ -243,7 +274,7 @@ The original v1 endpoints (`/train`, `/predict`, `/eda`, `/forecast`, `/hypothes
 
 ## Trust: how results are checked
 
-The test suite (`tests/`, 197 tests) checks results three ways:
+The test suite (`tests/`, 207 tests) checks results three ways:
 
 - **Planted effects:** the test hides a known signal in synthetic data, and the engine must
   find it (a real treatment effect, a real change point, a real cluster).
@@ -281,6 +312,9 @@ All settings are environment variables. None are required for local use.
 | `ENGINE_REQUIRE_APPROVAL` | 0 | 1 = promoting a model to production needs an approver. |
 | `ENGINE_MODEL_DIR` | `~/.cache/askdeepakai-models` | Where the pretrained text models live. |
 | `ENGINE_ALLOW_PRIVATE_NETWORK` | 0 | 1 = connectors may reach private addresses (local development only). |
+| `ENGINE_REQUIRE_TENANT` | 0 | 1 = every `/v2` request must name its workspace (`X-Engine-Tenant`). |
+| `ENGINE_TENANT_MAX_MB` | none | Storage quota per workspace. |
+| `ENGINE_ANON_TTL_DAYS` | 30 | Idle `anon-…` workspaces are erased after this many days (0 = never). |
 
 The full list is in [docs/DEPLOY_ENGINE.md](docs/DEPLOY_ENGINE.md#engine-settings).
 
@@ -304,7 +338,8 @@ Step-by-step guide, costs and security notes: [docs/DEPLOY_ENGINE.md](docs/DEPLO
 .
 ├── main.py                  FastAPI app: v1 endpoints + mounts the v2 engine
 ├── engine/                  The v2 engine
-│   ├── api.py               /v2 routes: datasets, run, jobs; token and audit middleware
+│   ├── api.py               /v2 routes: datasets, run, jobs, workspace; tenant, token and audit middleware
+│   ├── tenancy.py           Workspaces: per-tenant storage, quotas, retention
 │   ├── mlops_api.py         /v2 routes: models, runs, experiments, pipelines, schedules, audit
 │   ├── registry.py          Capability registry (name → typed params → function)
 │   ├── core.py              Errors, manifests, the run context

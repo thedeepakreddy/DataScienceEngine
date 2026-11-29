@@ -10,6 +10,8 @@
 # change: git pull && PROJECT_ID=<project> bash scripts/deploy_engine_cloudrun.sh
 # The token never appears on screen; read it with
 #   gcloud secrets versions access latest --secret=engine-token
+# Every workspace is kept separate (ENGINE_REQUIRE_TENANT=1: callers name theirs in X-Engine-Tenant), with a
+# storage quota each (ENGINE_TENANT_MAX_MB, default 1024). ENGINE_REQUIRE_TENANT=0 allows the shared space too.
 # Optional: CORS_ORIGIN=https://your-app.example lets that web app upload straight to the bucket.
 set -euo pipefail
 
@@ -88,7 +90,7 @@ gcloud config set builds/timeout 3600 >/dev/null
 gcloud run deploy "$SERVICE" --source . --region "$REGION" --service-account "$SA" \
   --cpu 2 --memory 4Gi --min-instances 0 --max-instances 2 --concurrency 8 --timeout 3600 \
   --allow-unauthenticated --quiet \
-  --set-env-vars "ENGINE_STORAGE=${BUCKET}/engine,ENGINE_LOG_FORMAT=json,ENGINE_SCHEDULER=0" \
+  --set-env-vars "ENGINE_STORAGE=${BUCKET}/engine,ENGINE_LOG_FORMAT=json,ENGINE_SCHEDULER=0,ENGINE_REQUIRE_TENANT=${ENGINE_REQUIRE_TENANT:-1},ENGINE_TENANT_MAX_MB=${ENGINE_TENANT_MAX_MB:-1024}" \
   --set-secrets "ENGINE_TOKEN=engine-token:latest"
 URL=$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')
 TOKEN=$(gcloud secrets versions access latest --secret=engine-token)

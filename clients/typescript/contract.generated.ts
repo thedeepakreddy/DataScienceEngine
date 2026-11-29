@@ -2,7 +2,7 @@
 // change the engine, then run `python scripts/gen_contract.py`.
 /* eslint-disable */
 
-export const CONTRACT_HASH = "58cf0e94b615cdf7";
+export const CONTRACT_HASH = "d76db89b16ad1829";
 
 export const ENGINE_VERSION = "2.0.0";
 
@@ -2256,6 +2256,8 @@ export const ENGINE_ROUTES = [
   "POST /v2/schedules/tick",
   "DELETE /v2/schedules/{sid}",
   "PATCH /v2/schedules/{sid}",
+  "DELETE /v2/tenant",
+  "GET /v2/tenant",
   "GET /v2/text-models"
 ] as const;
 export type EngineRoute = (typeof ENGINE_ROUTES)[number];

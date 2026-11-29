@@ -202,6 +202,19 @@ def from_api(ctx, p: ApiParams):
     return {"dataset": meta, "records": len(rows), "pages": pages, "columns": list(df.columns)[:200]}
 
 
+def check_gcs_access(bucket: str, path: str) -> None:
+    """The engine's own bucket holds every workspace's data, so from it a workspace may only import
+    files it uploaded itself (POST /v2/datasets/upload-url). Other buckets are read with whatever
+    access their owner gave the engine's service account."""
+    from ..api import state
+
+    storage = state.storage
+    if getattr(storage, "kind", "") != "gcs":
+        return
+    if bucket == storage.bucket.name and not path.startswith(storage._k("uploads/")):
+        raise EngineError("From the engine's own bucket you can only import files you uploaded to this workspace.", 403, "forbidden")
+
+
 class GcsParams(BaseModel):
     uri: str = Field(..., pattern=r"^gs://[^/]+/.+", description="gs://bucket/path/file.csv")
     name: str | None = None
@@ -214,6 +227,7 @@ def from_gcs(ctx, p: GcsParams):  # pragma: no cover - needs Google Cloud creden
     from google.cloud import storage as gcs
 
     bucket, _, path = p.uri[5:].partition("/")
+    check_gcs_access(bucket, path)
     tmp = tempfile.NamedTemporaryFile(suffix=os.path.splitext(path)[1] or ".csv", delete=False).name
     try:
         blob = gcs.Client().bucket(bucket).blob(path)
