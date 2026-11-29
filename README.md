@@ -1,6 +1,6 @@
-# Data Science Infrastructure
+# Data Science Engine
 
-[![CI](https://github.com/thedeepakreddy/Data-Science-Infrastructure/actions/workflows/ci.yml/badge.svg)](https://github.com/thedeepakreddy/Data-Science-Infrastructure/actions/workflows/ci.yml)
+[![CI](https://github.com/thedeepakreddy/data-science-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/thedeepakreddy/data-science-engine/actions/workflows/ci.yml)
 ![Python 3.13](https://img.shields.io/badge/python-3.13-blue)
 ![FastAPI](https://img.shields.io/badge/API-FastAPI-009688)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
@@ -93,8 +93,8 @@ Each analysis below is one call: `POST /v2/run/<name>`. Every parameter is liste
 **Requirements:** Python 3.13 (or Docker).
 
 ```bash
-git clone https://github.com/thedeepakreddy/Data-Science-Infrastructure.git
-cd Data-Science-Infrastructure
+git clone https://github.com/thedeepakreddy/data-science-engine.git
+cd data-science-engine
 python3.13 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 uvicorn main:app --port 8000
