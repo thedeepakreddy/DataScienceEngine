@@ -84,6 +84,33 @@ class Catalog:
             raise EngineError(f"“{name}” has no version {want}.", 404, "not_found")
         return hit
 
+    def history(self, name: str, frm: int | None, to: int | None = None) -> dict[str, Any]:
+        """What changed between two versions, along the versions' parents: `steps` lead from
+        the versions' common ancestor to `to` (oldest first); `undone` are versions after the
+        ancestor that `frm` had and `to` doesn't (an undo, or a different line of work)."""
+        d = self.state()["datasets"].get(valid_name(name))
+        if not d:
+            raise EngineError(f"No dataset is named “{name}” in this workspace.", 404, "not_found")
+        by = {v["version"]: v for v in d["versions"]}
+        to = to or d["head"]
+        if to not in by:
+            raise EngineError(f"“{name}” has no version {to}.", 404, "not_found")
+
+        def line(v: int | None) -> list[int]:
+            out = []
+            while v is not None and v in by and v not in out:
+                out.append(v)
+                v = by[v].get("parent")
+            return out
+
+        to_line = line(to)
+        from_line = line(frm) if frm else []
+        common = next((v for v in from_line if v in set(to_line)), None)
+        steps = [by[v] for v in reversed(to_line[: to_line.index(common)] if common in to_line else to_line)]
+        undone = [by[v] for v in (from_line[: from_line.index(common)] if common is not None else from_line)]
+        return {"name": name, "from": frm, "to": to, "common": common, "steps": steps, "undone": undone,
+                "complete": common is not None or not frm}
+
     def changes(self, after: int = 0, wait: float = 0.0, poll: float = 2.0) -> dict[str, Any]:
         """Activity after `seq`; waits up to `wait` seconds for something new."""
         deadline = time.monotonic() + max(0.0, min(wait, 55.0))
@@ -101,7 +128,8 @@ class Catalog:
     def add_version(self, name: str, dataset_id: str, base: int | None, *, label: str, surface: str = "api",
                     actor: str | None = None, origin: str | None = None, operation: dict[str, Any] | None = None,
                     code: str | None = None, client_ref: str | None = None, rows: int | None = None,
-                    columns: list[dict[str, Any]] | None = None, force: bool = False) -> dict[str, Any]:
+                    columns: list[dict[str, Any]] | None = None, force: bool = False, code_language: str | None = None,
+                    inputs: dict[str, int] | None = None) -> dict[str, Any]:
         valid_name(name)
         surface = surface if surface in SURFACES else "api"
 
@@ -115,7 +143,11 @@ class Catalog:
                 d = st["datasets"][name] = {"name": name, "head": 0, "next": 1, "createdAt": now_iso(), "versions": []}
             v = {"version": d["next"], "datasetId": dataset_id, "parent": head, "label": (label or "")[:200],
                  "surface": surface, "actor": (actor or None) and actor[:200], "createdAt": now_iso(),
-                 "operation": operation, "code": code[:20000] if code else None, "clientRef": client_ref,
+                 "operation": operation, "code": code[:20000] if code else None,
+                 "codeLanguage": code_language if code and code_language in ("sql", "python", "r") else None,
+                 # Other tables (name → version) this one was made from: the lineage.
+                 "inputs": {k: int(v) for k, v in list((inputs or {}).items())[:50] if k != name and NAME_RE.fullmatch(k)} or None,
+                 "clientRef": client_ref,
                  "rows": rows, "columns": columns[:500] if columns else None, "forced": bool(force and d["versions"] and base != head)}
             d["versions"].append(v)
             d["next"] += 1
@@ -191,4 +223,4 @@ class Catalog:
         head = next((v for v in d["versions"] if v["version"] == d["head"]), None)
         return {"name": d["name"], "head": d["head"], "createdAt": d.get("createdAt"), "current": head,
                 "versions": [{k: v[k] for k in ("version", "datasetId", "parent", "label", "surface", "actor", "createdAt", "rows",
-                                                "clientRef", "forced") if k in v} for v in d["versions"]]}
+                                                "clientRef", "forced", "inputs", "codeLanguage") if k in v} for v in d["versions"]]}

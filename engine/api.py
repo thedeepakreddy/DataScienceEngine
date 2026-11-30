@@ -13,7 +13,7 @@ import time
 import uuid
 from typing import Any, Literal
 
-from fastapi import APIRouter, File, Form, Request, UploadFile
+from fastapi import APIRouter, File, Form, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -440,6 +440,8 @@ class VersionBody(BaseModel):
     origin: str | None = Field(None, max_length=80, description="The screen that made it, so it can ignore its own changes.")
     operation: dict[str, Any] | None = None
     code: str | None = Field(None, max_length=20000, description="The equivalent SQL, Python or R.")
+    code_language: Literal["sql", "python", "r"] | None = Field(None, description="The language of `code`.")
+    inputs: dict[str, int] = Field(default_factory=dict, description="Other tables (name → version) this version was made from.")
     client_ref: str | None = Field(None, max_length=80)
     force: bool = Field(False, description="Replace even if the head moved (logged).")
 
@@ -499,7 +501,14 @@ def catalog_add_version(name: str, body: VersionBody, request: Request) -> dict[
     return state.catalog.add_version(
         name, body.dataset_id, body.base, label=body.label, surface=body.surface, actor=request.headers.get("x-engine-user"),
         origin=body.origin, operation=body.operation, code=body.code, client_ref=body.client_ref, rows=meta.get("rows"),
-        columns=meta.get("columns"), force=body.force)
+        columns=meta.get("columns"), force=body.force, code_language=body.code_language, inputs=body.inputs)
+
+
+@router.get("/catalog/datasets/{name}/history")
+def catalog_history(name: str, after: int | None = Query(None, alias="from", ge=1), to: int | None = Query(None, ge=1)) -> dict[str, Any]:
+    """What changed between two versions (`from` → `to`, default the current one): each step with where it was
+    made, by whom, its operation and its code, and any versions that were undone on the way."""
+    return state.catalog.history(name, after, to)
 
 
 @router.post("/catalog/datasets/{name}/head")
@@ -587,7 +596,7 @@ def catalog_query(body: CatalogQueryBody, request: Request) -> dict[str, Any]:
             v = state.catalog.add_version(
                 body.save_as, meta["id"], body.save_base, label=body.save_label or "Saved from a notebook query",
                 surface="notebook", actor=request.headers.get("x-engine-user"), origin=body.origin, code=text, rows=meta.get("rows"),
-                columns=meta.get("columns"), force=body.force)
+                columns=meta.get("columns"), force=body.force, code_language="sql", inputs=used)
             out["saved"] = {"name": body.save_as, "version": v["version"], "datasetId": meta["id"], "rows": meta.get("rows")}
         return out
     finally:

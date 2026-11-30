@@ -153,3 +153,32 @@ def test_catalog_rereads_only_when_storage_changed(tmp_path):
     assert Counting.reads == 1                      # read once, then served from memory
     cat.add_version("t", "ds_2", 1, label="second")
     assert cat.changes(after=1)["events"][0]["version"] == 2   # a write is seen at once
+
+
+def test_history_says_what_changed_with_code_and_undos(client):
+    T = {"X-Engine-Tenant": "org-hist"}
+
+    def ds(rows):
+        return client.post("/v2/datasets", json={"name": "h", "rows": rows}, headers=T).json()["id"]
+
+    def add(base, label, **extra):
+        r = client.post("/v2/catalog/datasets/h/versions", headers=T, json={"dataset_id": ds([{"a": 1}]), "base": base, "label": label, **extra})
+        assert r.status_code == 200, r.text
+        return r.json()["version"]
+
+    add(None, "import")
+    add(1, "drop column b", surface="studio", operation={"op": "drop_columns", "params": {"columns": ["b"]}},
+        code="df = df.drop(columns=['b'])", code_language="python")
+    add(2, "only 2026", surface="notebook", code="df = df[df.year == 2026]", code_language="python", inputs={"calendar": 3, "h": 9})
+    h = client.get("/v2/catalog/datasets/h/history?from=1", headers=T).json()
+    assert [s["version"] for s in h["steps"]] == [2, 3] and h["undone"] == [] and h["common"] == 1
+    assert h["steps"][0]["code"] == "df = df.drop(columns=['b'])" and h["steps"][0]["codeLanguage"] == "python"
+    assert h["steps"][1]["inputs"] == {"calendar": 3}                     # never itself
+    # Undo back to v2, then a new line of work: v3 was undone on the way to v4.
+    client.post("/v2/catalog/datasets/h/head", headers=T, json={"version": 2, "base": 3})
+    add(2, "fill gaps")
+    h = client.get("/v2/catalog/datasets/h/history?from=3", headers=T).json()
+    assert [s["version"] for s in h["steps"]] == [4] and [u["version"] for u in h["undone"]] == [3] and h["common"] == 2
+    assert client.get("/v2/catalog/datasets/h/history?from=1&to=9", headers=T).status_code == 404
+    snap = client.get("/v2/catalog/datasets/h", headers=T).json()
+    assert snap["versions"][2]["inputs"] == {"calendar": 3}

@@ -2,7 +2,7 @@
 // change the engine, then run `python scripts/gen_contract.py`.
 /* eslint-disable */
 
-export const CONTRACT_HASH = "d6a20efd1d5e34d2";
+export const CONTRACT_HASH = "e8d59da4ca17f32c";
 
 export const ENGINE_VERSION = "2.0.0";
 
@@ -2226,6 +2226,7 @@ export const ENGINE_ROUTES = [
   "GET /v2/catalog/datasets/{name}",
   "GET /v2/catalog/datasets/{name}/data",
   "POST /v2/catalog/datasets/{name}/head",
+  "GET /v2/catalog/datasets/{name}/history",
   "POST /v2/catalog/datasets/{name}/versions",
   "POST /v2/catalog/query",
   "GET /v2/datasets",

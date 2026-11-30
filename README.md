@@ -191,6 +191,7 @@ Several screens (a web app, notebooks, agents) can work on the same data without
 - **Named datasets with immutable versions:** `POST /v2/catalog/datasets/{name}/versions` adds a version (an engine dataset id, a label, where it came from, the operation and its code). Names work as SQL tables and Python or R variables.
 - **No silent overwrites:** each write states the version it was based on (`base`); if the head moved, it is refused with `409 version_conflict` unless `force` is set (and logged).
 - **Undo:** `POST /v2/catalog/datasets/{name}/head` moves the current version.
+- **How each version was made:** a version can record its operation, its code (`code`, `code_language`: SQL, Python or R) and the other tables it was made from (`inputs`, its lineage). `GET /v2/catalog/datasets/{name}/history?from=&to=` returns what changed between two versions along the versions' parents, including anything undone on the way.
 - **Activity log and live updates:** `GET /v2/catalog/changes?after=<seq>&wait=<s>` returns everything after a point (new versions, head moves, finished analyses) and can wait for the next change.
 - **Safe with several engine instances:** the record is updated with compare-and-swap (Cloud Storage generation checks).
 
@@ -283,7 +284,7 @@ Full, interactive reference: `GET /docs` (Swagger) or `GET /openapi.json` on a r
 | Automation | `POST /v2/pipelines/run` · `POST`/`GET`/`PATCH`/`DELETE /v2/schedules` · `POST /v2/schedules/tick` |
 | Workspace | `GET /v2/tenant` · `DELETE /v2/tenant` (erase everything) |
 | Notebooks | `POST /v2/catalog/query` · `GET`/`POST /v2/notebooks` · `GET`/`PUT`/`DELETE /v2/notebooks/{id}` |
-| Catalog | `GET /v2/catalog` · `GET /v2/catalog/datasets/{name}` · `GET …/{name}/data` · `POST …/{name}/versions` · `POST …/{name}/head` · `GET /v2/catalog/changes` |
+| Catalog | `GET /v2/catalog` · `GET /v2/catalog/datasets/{name}` · `GET …/{name}/data` · `GET …/{name}/history` · `POST …/{name}/versions` · `POST …/{name}/head` · `GET /v2/catalog/changes` |
 | Governance | `GET /v2/audit` |
 
 `{ref}` is a model ID, a name (latest version), `name@v3`, `name@staging` or `name@production`.
