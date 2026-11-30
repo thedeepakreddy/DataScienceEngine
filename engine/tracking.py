@@ -45,6 +45,7 @@ def _flatten(d: Any, prefix: str = "") -> dict[str, Any]:
 class Runs:
     def __init__(self, storage: Storage) -> None:
         self.storage = storage
+        self.on_finish = None  # set by the engine: tells the workspace catalog an analysis finished
 
     def start(self, capability: str, dataset: dict[str, Any] | None, params: dict[str, Any], seed: int,
               experiment: str | None, tags: list[str], source: str = "api") -> dict[str, Any]:
@@ -71,6 +72,8 @@ class Runs:
                 run["durationSeconds"] = result["manifest"].get("durationSeconds")
             self.storage.put(f"runs/{run['id']}/result.json", json.dumps(result).encode())
         self.save(run)
+        if self.on_finish and run["status"] in ("done", "error"):
+            self.on_finish(run)
         return run
 
     def save(self, run: dict[str, Any]) -> None:

@@ -7,8 +7,10 @@ must read are cached locally on demand.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import tempfile
+import threading
 from pathlib import Path
 from typing import Protocol
 
@@ -23,6 +25,8 @@ class Storage(Protocol):
     def delete(self, key: str) -> None: ...
     def list(self, prefix: str) -> list[str]: ...
     def local_path(self, key: str) -> str: ...
+    def get_versioned(self, key: str) -> tuple[bytes | None, str | None]: ...
+    def put_if(self, key: str, data: bytes, token: str | None) -> bool: ...
 
 
 def _safe(key: str) -> str:
@@ -85,6 +89,25 @@ class LocalStorage:
             raise FileNotFoundError(key)
         return str(p)
 
+    # Compare-and-swap, for records several writers update (the workspace catalog).
+    _cas_lock = threading.Lock()
+
+    def get_versioned(self, key: str) -> tuple[bytes | None, str | None]:
+        p = self._p(key)
+        if not p.exists():
+            return None, None
+        data = p.read_bytes()
+        return data, hashlib.sha256(data).hexdigest()
+
+    def put_if(self, key: str, data: bytes, token: str | None) -> bool:
+        """Writes only if the record is unchanged since it was read (token None: only if it doesn't exist)."""
+        with self._cas_lock:
+            _, current = self.get_versioned(key)
+            if current != token:
+                return False
+            self.put(key, data)
+            return True
+
 
 class GCSStorage:  # pragma: no cover - needs Google Cloud credentials
     kind = "gcs"
@@ -127,6 +150,22 @@ class GCSStorage:  # pragma: no cover - needs Google Cloud credentials
     def list(self, prefix: str) -> list[str]:
         start = len(self.prefix) + 1 if self.prefix else 0
         return sorted(b.name[start:] for b in self.client.list_blobs(self.bucket, prefix=self._k(prefix) if prefix else self.prefix or None))
+
+    def get_versioned(self, key: str) -> tuple[bytes | None, str | None]:
+        blob = self.bucket.get_blob(self._k(key))
+        if blob is None:
+            return None, None
+        return blob.download_as_bytes(if_generation_match=blob.generation), str(blob.generation)
+
+    def put_if(self, key: str, data: bytes, token: str | None) -> bool:
+        """Cloud Storage generation preconditions: safe across engine instances."""
+        from google.api_core.exceptions import PreconditionFailed
+
+        try:
+            self.bucket.blob(self._k(key)).upload_from_string(data, if_generation_match=int(token) if token else 0)
+            return True
+        except PreconditionFailed:
+            return False
 
     def local_path(self, key: str) -> str:
         cached = self.cache / _safe(key)

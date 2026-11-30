@@ -99,6 +99,12 @@ class PrefixedStorage:
     def local_path(self, key: str) -> str:
         return self.base.local_path(self._key(key))
 
+    def get_versioned(self, key: str) -> tuple[bytes | None, str | None]:
+        return self.base.get_versioned(self._key(key))
+
+    def put_if(self, key: str, data: bytes, token: str | None) -> bool:
+        return self.base.put_if(self._key(key), data, token)
+
     # Cloud Storage specifics, used by the signed-upload route.
     @property
     def bucket(self):

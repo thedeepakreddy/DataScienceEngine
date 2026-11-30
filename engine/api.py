@@ -54,9 +54,14 @@ class EngineState:
         self.models = ModelStore(self.storage)
         self.runs = Runs(self.storage)
         self.audit = AuditLog(self.storage)
+        from .catalog import Catalog
         from .mlops_api import Schedules
 
         self.schedules = Schedules(self.storage)
+        self.catalog = Catalog(self.storage)
+        self.runs.on_finish = lambda run: self.catalog.note(
+            "run.finished", runId=run["id"], capability=run["capability"], status=run["status"], source=run.get("source"),
+            datasetId=(run.get("dataset") or {}).get("id"), modelId=run.get("modelId"))
 
 
 class Engine:
@@ -405,6 +410,63 @@ def erase_tenant() -> dict[str, Any]:
     engine.base.delete(f"schedule-index/{tenant}")
     log.info("erased workspace %s (%d files)", tenant, removed)
     return {"erased": tenant, "files": removed}
+
+
+# ---- the workspace catalog: one record shared by the studio, notebooks and agents ----
+class VersionBody(BaseModel):
+    dataset_id: str = Field(..., pattern=r"^ds_[0-9a-f]{24}$", description="The engine dataset holding this version's data.")
+    base: int | None = Field(None, ge=0, description="The version this was built from (null for a new name). Refused if the head has moved.")
+    label: str = Field("", max_length=200, description="What changed, in plain words.")
+    surface: Literal["studio", "notebook", "agent", "api", "schedule"] = "api"
+    origin: str | None = Field(None, max_length=80, description="The screen that made it, so it can ignore its own changes.")
+    operation: dict[str, Any] | None = None
+    code: str | None = Field(None, max_length=20000, description="The equivalent SQL, Python or R.")
+    client_ref: str | None = Field(None, max_length=80)
+    force: bool = Field(False, description="Replace even if the head moved (logged).")
+
+
+class HeadBody(BaseModel):
+    version: int = Field(..., ge=1)
+    base: int | None = Field(None, ge=0)
+    reason: str = Field("Switched version", max_length=200)
+    surface: Literal["studio", "notebook", "agent", "api", "schedule"] = "api"
+    origin: str | None = Field(None, max_length=80)
+    force: bool = False
+
+
+@router.get("/catalog")
+def catalog() -> dict[str, Any]:
+    """Every named dataset with its versions and head, and the latest activity number."""
+    return state.catalog.snapshot()
+
+
+@router.get("/catalog/datasets/{name}")
+def catalog_dataset(name: str, version: int | None = None) -> dict[str, Any]:
+    """One named dataset; with `version`, that version's full record (operation and code included)."""
+    if version is not None:
+        return state.catalog.resolve(name, version)
+    return state.catalog.dataset(name)
+
+
+@router.post("/catalog/datasets/{name}/versions")
+def catalog_add_version(name: str, body: VersionBody, request: Request) -> dict[str, Any]:
+    meta = state.datasets.meta(body.dataset_id)  # must be this workspace's data
+    return state.catalog.add_version(
+        name, body.dataset_id, body.base, label=body.label, surface=body.surface, actor=request.headers.get("x-engine-user"),
+        origin=body.origin, operation=body.operation, code=body.code, client_ref=body.client_ref, rows=meta.get("rows"),
+        columns=meta.get("columns"), force=body.force)
+
+
+@router.post("/catalog/datasets/{name}/head")
+def catalog_set_head(name: str, body: HeadBody, request: Request) -> dict[str, Any]:
+    return state.catalog.set_head(name, body.version, body.base, surface=body.surface, actor=request.headers.get("x-engine-user"),
+                                  origin=body.origin, reason=body.reason, force=body.force)
+
+
+@router.get("/catalog/changes")
+def catalog_changes(after: int = 0, wait: float = 0) -> dict[str, Any]:
+    """Activity after `after`. With `wait` (seconds, at most 55), waits for the next change: live updates."""
+    return state.catalog.changes(after=max(0, after), wait=wait)
 
 
 # ---- jobs ----

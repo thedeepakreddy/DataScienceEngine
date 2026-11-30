@@ -23,6 +23,7 @@ service or an AI agent.
 - [What it can do](#what-it-can-do)
 - [Quick start (5 minutes)](#quick-start-5-minutes)
 - [How it works](#how-it-works)
+- [Workspace catalog](#workspace-catalog-one-shared-record-of-a-project)
 - [Multi-tenant workspaces](#multi-tenant-workspaces)
 - [Using it from your own project](#using-it-from-your-own-project)
 - [The API](#the-api)
@@ -47,7 +48,7 @@ service or an AI agent.
 | **Reproducible** | Every result carries a manifest: engine and library versions, data fingerprint, parameters, seed and timings. Any run can be exported as a methods section or a Jupyter notebook that re-checks it. |
 | **Multi-tenant** | Every user or company gets a fully separate workspace (`X-Engine-Tenant`): datasets, models, runs, jobs, schedules and audit log are stored apart, with quotas, one-call erase and automatic expiry of anonymous workspaces. |
 | **Production ready** | Token auth, background jobs with progress and cancel, result cache, audit log, structured logs, schedules, typed errors, Docker image, one-command deploy to Google Cloud Run (free tier) or Hugging Face Spaces. |
-| **Tested** | 207 tests, including checks against published reference results (R, SciPy, statsmodels, lifelines). |
+| **Tested** | 215 tests, including checks against published reference results (R, SciPy, statsmodels, lifelines). |
 
 ---
 
@@ -183,6 +184,20 @@ your app ──HTTP──▶│ token check → audit log → /v2 router        
 
 ---
 
+## Workspace catalog: one shared record of a project
+
+Several screens (a web app, notebooks, agents) can work on the same data without overwriting each other:
+
+- **Named datasets with immutable versions:** `POST /v2/catalog/datasets/{name}/versions` adds a version (an engine dataset id, a label, where it came from, the operation and its code). Names work as SQL tables and Python or R variables.
+- **No silent overwrites:** each write states the version it was based on (`base`); if the head moved, it is refused with `409 version_conflict` unless `force` is set (and logged).
+- **Undo:** `POST /v2/catalog/datasets/{name}/head` moves the current version.
+- **Activity log and live updates:** `GET /v2/catalog/changes?after=<seq>&wait=<s>` returns everything after a point (new versions, head moves, finished analyses) and can wait for the next change.
+- **Safe with several engine instances:** the record is updated with compare-and-swap (Cloud Storage generation checks).
+
+`GET /v2/catalog` lists every dataset and version; `GET /v2/catalog/datasets/{name}?version=N` gives one version's full record. Covered by `tests/test_v2_catalog.py`.
+
+---
+
 ## Multi-tenant workspaces
 
 One engine can safely serve many users or many companies. The caller (normally your
@@ -259,6 +274,7 @@ Full, interactive reference: `GET /docs` (Swagger) or `GET /openapi.json` on a r
 | Runs and experiments | `GET /v2/runs` · `GET /v2/runs/{id}` · `POST /v2/runs/compare` · `GET /v2/experiments` · `GET /v2/runs/{id}/methods` · `GET /v2/runs/{id}/notebook` |
 | Automation | `POST /v2/pipelines/run` · `POST`/`GET`/`PATCH`/`DELETE /v2/schedules` · `POST /v2/schedules/tick` |
 | Workspace | `GET /v2/tenant` · `DELETE /v2/tenant` (erase everything) |
+| Catalog | `GET /v2/catalog` · `GET /v2/catalog/datasets/{name}` · `POST …/{name}/versions` · `POST …/{name}/head` · `GET /v2/catalog/changes` |
 | Governance | `GET /v2/audit` |
 
 `{ref}` is a model ID, a name (latest version), `name@v3`, `name@staging` or `name@production`.
@@ -274,7 +290,7 @@ The original v1 endpoints (`/train`, `/predict`, `/eda`, `/forecast`, `/hypothes
 
 ## Trust: how results are checked
 
-The test suite (`tests/`, 207 tests) checks results three ways:
+The test suite (`tests/`, 215 tests) checks results three ways:
 
 - **Planted effects:** the test hides a known signal in synthetic data, and the engine must
   find it (a real treatment effect, a real change point, a real cluster).
