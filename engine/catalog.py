@@ -48,11 +48,20 @@ class Catalog:
     def __init__(self, storage) -> None:
         self.storage = storage
         self._changed = threading.Condition()
+        self._cache: tuple[str, dict[str, Any]] | None = None  # (storage stamp, parsed record)
 
     # ---- reading ----
     def state(self) -> dict[str, Any]:
+        """The record (read-only). Re-read only when storage says it changed, so frequent
+        checks for news (the studio's live channel) cost a metadata lookup."""
+        stamp = self.storage.stamp(KEY) if hasattr(self.storage, "stamp") else None
+        if stamp is not None and self._cache and self._cache[0] == stamp:
+            return self._cache[1]
         data, _ = self.storage.get_versioned(KEY)
-        return json.loads(data) if data else empty_state()
+        st = json.loads(data) if data else empty_state()
+        if stamp is not None:
+            self._cache = (stamp, st)
+        return st
 
     def snapshot(self) -> dict[str, Any]:
         st = self.state()

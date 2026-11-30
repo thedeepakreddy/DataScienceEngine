@@ -109,6 +109,9 @@ class PrefixedStorage:
     def put_if(self, key: str, data: bytes, token: str | None) -> bool:
         return self.base.put_if(self._key(key), data, token)
 
+    def stamp(self, key: str) -> str | None:
+        return self.base.stamp(self._key(key))
+
     # Cloud Storage specifics, used by the signed-upload route.
     @property
     def bucket(self):

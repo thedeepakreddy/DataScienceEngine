@@ -122,3 +122,34 @@ def test_concurrent_writers_never_lose_a_version(client):
     assert not errors
     d = cat.dataset("race")
     assert [v["version"] for v in d["versions"]] == list(range(1, 17)) and d["head"] == 16
+
+
+def test_catalog_rereads_only_when_storage_changed(tmp_path):
+    """With storage that reports a generation (Cloud Storage), checks for news don't re-read the record."""
+    from engine.catalog import Catalog
+    from engine.storage import LocalStorage
+
+    class Counting(LocalStorage):
+        reads = 0
+        gen = 0
+
+        def get_versioned(self, key):
+            Counting.reads += 1
+            return super().get_versioned(key)
+
+        def put_if(self, key, data, token):
+            ok = super().put_if(key, data, token)
+            Counting.gen += ok
+            return ok
+
+        def stamp(self, key):
+            return str(Counting.gen) if self.exists(key) else None
+
+    cat = Catalog(Counting(str(tmp_path)))
+    cat.add_version("t", "ds_1", None, label="first")
+    Counting.reads = 0
+    for _ in range(5):
+        assert cat.changes(after=0)["seq"] == 1
+    assert Counting.reads == 1                      # read once, then served from memory
+    cat.add_version("t", "ds_2", 1, label="second")
+    assert cat.changes(after=1)["events"][0]["version"] == 2   # a write is seen at once

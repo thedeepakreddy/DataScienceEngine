@@ -217,7 +217,9 @@ class AuditMiddleware(BaseHTTPMiddleware):
             status = response.status_code
             return response
         finally:
-            if request.url.path.startswith("/v2") and request.method != "OPTIONS" and request.url.path != "/v2/audit":
+            # Checks for news (the live channel asks about once a second) aren't actions worth auditing.
+            quiet = request.method == "GET" and request.url.path in ("/v2/audit", "/v2/catalog/changes")
+            if request.url.path.startswith("/v2") and request.method != "OPTIONS" and not quiet:
                 try:
                     state.audit.record({"method": request.method, "path": request.url.path, "status": status,
                                         "ms": round((time.perf_counter() - started) * 1000, 1),

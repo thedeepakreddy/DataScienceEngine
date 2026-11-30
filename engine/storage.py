@@ -27,6 +27,7 @@ class Storage(Protocol):
     def local_path(self, key: str) -> str: ...
     def get_versioned(self, key: str) -> tuple[bytes | None, str | None]: ...
     def put_if(self, key: str, data: bytes, token: str | None) -> bool: ...
+    def stamp(self, key: str) -> str | None: ...
 
 
 def _safe(key: str) -> str:
@@ -99,6 +100,10 @@ class LocalStorage:
         data = p.read_bytes()
         return data, hashlib.sha256(data).hexdigest()
 
+    def stamp(self, key: str) -> str | None:
+        """None: local files are cheap to read, and file times are too coarse to cache on safely."""
+        return None
+
     def put_if(self, key: str, data: bytes, token: str | None) -> bool:
         """Writes only if the record is unchanged since it was read (token None: only if it doesn't exist)."""
         with self._cas_lock:
@@ -156,6 +161,10 @@ class GCSStorage:  # pragma: no cover - needs Google Cloud credentials
         if blob is None:
             return None, None
         return blob.download_as_bytes(if_generation_match=blob.generation), str(blob.generation)
+
+    def stamp(self, key: str) -> str | None:
+        blob = self.bucket.get_blob(self._k(key))  # metadata only
+        return str(blob.generation) if blob is not None else None
 
     def put_if(self, key: str, data: bytes, token: str | None) -> bool:
         """Cloud Storage generation preconditions: safe across engine instances."""
