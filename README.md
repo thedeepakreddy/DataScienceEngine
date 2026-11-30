@@ -194,7 +194,7 @@ Several screens (a web app, notebooks, agents) can work on the same data without
 - **Activity log and live updates:** `GET /v2/catalog/changes?after=<seq>&wait=<s>` returns everything after a point (new versions, head moves, finished analyses) and can wait for the next change.
 - **Safe with several engine instances:** the record is updated with compare-and-swap (Cloud Storage generation checks).
 
-**Notebook SQL:** `POST /v2/catalog/query` runs one read-only DuckDB query where every named dataset is a table (at its current version, or pinned with `versions`), reports which versions it read, and with `save_as` saves the full result as a new version recorded as made in a notebook, with its SQL. Notebooks are stored per workspace in Jupyter format with revision checks: `GET/POST /v2/notebooks`, `GET/PUT/DELETE /v2/notebooks/{id}`.
+**Notebook SQL:** `POST /v2/catalog/query` runs one read-only DuckDB query where every named dataset is a table (at its current version, or pinned with `versions`), reports which versions it read, and with `save_as` saves the full result as a new version recorded as made in a notebook, with its SQL. Notebooks are stored per workspace in Jupyter format with revision checks: `GET/POST /v2/notebooks`, `GET/PUT/DELETE /v2/notebooks/{id}`; each says its language (`sql`, `python` or `r`, from its kernel).
 
 `GET /v2/catalog` lists every dataset and version; `GET /v2/catalog/datasets/{name}?version=N` gives one version's full record. Covered by `tests/test_v2_catalog.py`.
 
@@ -222,8 +222,14 @@ curl -H "X-Engine-Token: …" -H "X-Engine-Tenant: org-acme" http://localhost:80
 - Ids are 3–64 letters, digits, `-` or `_`. Use opaque ids (for example a keyed hash
   of the user or company), not email addresses.
 - From the engine's own Cloud Storage bucket, a workspace can only import files it uploaded itself.
+- **Workspace keys** let code you don't fully trust (a notebook kernel, a script) use one
+  workspace without the engine token. With `ENGINE_WORKSPACE_KEY` set (32+ characters), the
+  engine accepts `X-Workspace-Token: <key>`, an expiring key for one workspace signed with it
+  (`engine.tenancy.mint_workspace_token`). Such a key reaches that workspace's `/v2` routes
+  only: never another workspace, never erasing it, never ticking schedules.
+  `GET /v2/catalog/datasets/{name}/data?format=parquet|csv` gives a notebook a whole table.
 
-The isolation is covered by `tests/test_v2_tenancy.py`. Data Science Studio uses this:
+The isolation is covered by `tests/test_v2_tenancy.py` and `tests/test_v2_workspace_keys.py`. Data Science Studio uses this:
 its server derives each visitor's workspace from a signed session or a single sign-on login.
 
 ---
@@ -277,7 +283,7 @@ Full, interactive reference: `GET /docs` (Swagger) or `GET /openapi.json` on a r
 | Automation | `POST /v2/pipelines/run` · `POST`/`GET`/`PATCH`/`DELETE /v2/schedules` · `POST /v2/schedules/tick` |
 | Workspace | `GET /v2/tenant` · `DELETE /v2/tenant` (erase everything) |
 | Notebooks | `POST /v2/catalog/query` · `GET`/`POST /v2/notebooks` · `GET`/`PUT`/`DELETE /v2/notebooks/{id}` |
-| Catalog | `GET /v2/catalog` · `GET /v2/catalog/datasets/{name}` · `POST …/{name}/versions` · `POST …/{name}/head` · `GET /v2/catalog/changes` |
+| Catalog | `GET /v2/catalog` · `GET /v2/catalog/datasets/{name}` · `GET …/{name}/data` · `POST …/{name}/versions` · `POST …/{name}/head` · `GET /v2/catalog/changes` |
 | Governance | `GET /v2/audit` |
 
 `{ref}` is a model ID, a name (latest version), `name@v3`, `name@staging` or `name@production`.
@@ -334,6 +340,7 @@ All settings are environment variables. None are required for local use.
 | `ENGINE_REQUIRE_TENANT` | 0 | 1 = every `/v2` request must name its workspace (`X-Engine-Tenant`). |
 | `ENGINE_TENANT_MAX_MB` | none | Storage quota per workspace. |
 | `ENGINE_ANON_TTL_DAYS` | 30 | Idle `anon-…` workspaces are erased after this many days (0 = never). |
+| `ENGINE_WORKSPACE_KEY` | unset (off) | 32+ characters: signs the one-workspace keys accepted in `X-Workspace-Token`. |
 
 The full list is in [docs/DEPLOY_ENGINE.md](docs/DEPLOY_ENGINE.md#engine-settings).
 

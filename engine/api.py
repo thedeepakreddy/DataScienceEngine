@@ -29,6 +29,8 @@ from .tenancy import (
     TENANT_FREE_PATHS,
     TENANT_HEADER,
     TENANT_ROOT,
+    WORKSPACE_TOKEN_DENIED,
+    WORKSPACE_TOKEN_HEADER,
     LastSeen,
     PrefixedStorage,
     anon_ttl_days,
@@ -37,6 +39,7 @@ from .tenancy import (
     tenant_quota_bytes,
     tenant_scope,
     valid_tenant,
+    verify_workspace_token,
 )
 from .tracking import AuditLog, Runs
 
@@ -156,6 +159,11 @@ class TokenMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         token = os.environ.get("ENGINE_TOKEN")
+        if request.scope.get("engine.workspace_key"):
+            # A workspace key (a notebook kernel) already proved which workspace it may use.
+            if (request.method, request.url.path) in WORKSPACE_TOKEN_DENIED or not request.url.path.startswith("/v2"):
+                return JSONResponse({"detail": "A workspace key can't do that.", "code": "forbidden"}, status_code=403)
+            return await call_next(request)
         if token and request.url.path not in OPEN_PATHS and request.method != "OPTIONS":
             sent = request.headers.get("x-engine-token", "")
             if not hmac.compare_digest(sent.encode(), token.encode()):
@@ -173,8 +181,17 @@ class TenantMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        raw = next((v.decode("latin-1") for k, v in scope.get("headers", []) if k.decode("latin-1").lower() == TENANT_HEADER), None)
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        raw = headers.get(TENANT_HEADER)
         path = scope.get("path", "")
+        wkey = headers.get(WORKSPACE_TOKEN_HEADER)
+        if wkey:
+            keyed = verify_workspace_token(os.environ.get("ENGINE_WORKSPACE_KEY"), wkey.strip())
+            if not keyed or (raw and raw.strip() != keyed):
+                return await JSONResponse({"detail": "The workspace key is missing, expired or for another workspace.", "code": "unauthorized"},
+                                          status_code=401)(scope, receive, send)
+            scope["engine.workspace_key"] = True
+            raw = keyed
         try:
             tenant = valid_tenant(raw.strip() if raw else None)
         except EngineError as err:
@@ -448,6 +465,32 @@ def catalog_dataset(name: str, version: int | None = None) -> dict[str, Any]:
     return state.catalog.dataset(name)
 
 
+@router.get("/catalog/datasets/{name}/data")
+def catalog_dataset_data(name: str, version: int | None = None, format: Literal["parquet", "csv"] = "parquet"):
+    """The whole table, as Parquet (Python) or CSV (R), for notebook kernels. The version is in X-Catalog-Version."""
+    from fastapi.responses import FileResponse, Response
+
+    rec = state.catalog.resolve(name, version)
+    path = state.datasets.path(rec["datasetId"])
+    head = {"X-Catalog-Version": str(rec["version"]), "X-Catalog-Name": name}
+    if format == "parquet":
+        return FileResponse(path, media_type="application/vnd.apache.parquet", filename=f"{name}.parquet", headers=head)
+    import duckdb
+
+    from .datasets import _lit
+
+    tmp = tempfile.NamedTemporaryFile(suffix=".csv", delete=False).name
+    try:
+        con = duckdb.connect()
+        con.execute(f"COPY (SELECT * FROM read_parquet({_lit(path)})) TO {_lit(tmp)} (FORMAT csv, HEADER true)")
+        con.close()
+        with open(tmp, "rb") as f:
+            data = f.read()
+    finally:
+        os.unlink(tmp)
+    return Response(data, media_type="text/csv", headers={**head, "Content-Disposition": f'attachment; filename="{name}.csv"'})
+
+
 @router.post("/catalog/datasets/{name}/versions")
 def catalog_add_version(name: str, body: VersionBody, request: Request) -> dict[str, Any]:
     meta = state.datasets.meta(body.dataset_id)  # must be this workspace's data
@@ -578,6 +621,16 @@ def _nb_check(nb: dict[str, Any]) -> bytes:
     return raw
 
 
+def _nb_language(nb: dict[str, Any]) -> str:
+    """sql, python or r, from the notebook's kernel (notebooks without one are SQL notebooks)."""
+    meta = nb.get("metadata") or {}
+    lang = str((meta.get("kernelspec") or {}).get("language") or (meta.get("language_info") or {}).get("name") or "sql").lower()
+    return lang if lang in ("python", "r") else "sql"
+
+
+NB_FIELDS = ("id", "name", "language", "revision", "updatedAt", "updatedBy", "cells")
+
+
 @router.get("/notebooks")
 def list_notebooks() -> list[dict[str, Any]]:
     import json as _json
@@ -587,7 +640,8 @@ def list_notebooks() -> list[dict[str, Any]]:
         if key.endswith(".json"):
             try:
                 rec = _json.loads(state.storage.get(key))
-                out.append({k: rec[k] for k in ("id", "name", "revision", "updatedAt", "updatedBy", "cells") if k in rec})
+                rec.setdefault("language", _nb_language(rec.get("notebook") or {}))
+                out.append({k: rec[k] for k in NB_FIELDS if k in rec})
             except (FileNotFoundError, ValueError):
                 continue
     return sorted(out, key=lambda r: r.get("updatedAt") or "", reverse=True)
@@ -600,7 +654,9 @@ def get_notebook(nb_id: str) -> dict[str, Any]:
     data, _ = state.storage.get_versioned(_nb_key(nb_id))
     if data is None:
         raise EngineError(f"Notebook {nb_id} wasn't found.", 404, "not_found")
-    return _json.loads(data)
+    rec = _json.loads(data)
+    rec.setdefault("language", _nb_language(rec.get("notebook") or {}))
+    return rec
 
 
 @router.post("/notebooks")
@@ -630,13 +686,13 @@ def _save_notebook(nb_id: str, body: NotebookBody, request: Request, create: boo
     if not create and body.base_revision != revision:
         raise EngineError(f"This notebook was saved somewhere else since (now revision {revision}). Reload it first.", 409,
                           "notebook_conflict")
-    rec = {"id": nb_id, "name": body.name, "revision": revision + 1, "updatedAt": now_iso(),
+    rec = {"id": nb_id, "name": body.name, "language": _nb_language(body.notebook), "revision": revision + 1, "updatedAt": now_iso(),
            "updatedBy": request.headers.get("x-engine-user"), "cells": len(body.notebook.get("cells", [])), "notebook": body.notebook}
     if not state.storage.put_if(key, _json.dumps(rec).encode(), token):
         raise EngineError("This notebook was saved somewhere else at the same moment. Reload it first.", 409, "notebook_conflict")
     state.catalog.note("notebook.saved", notebookId=nb_id, name=body.name, revision=rec["revision"], origin=body.origin,
                        actor=rec["updatedBy"])
-    return {k: rec[k] for k in ("id", "name", "revision", "updatedAt", "updatedBy", "cells")}
+    return {k: rec[k] for k in NB_FIELDS}
 
 
 @router.delete("/notebooks/{nb_id}")

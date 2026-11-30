@@ -90,3 +90,16 @@ def test_notebook_storage_with_revisions(client):
     assert bad.status_code == 422
     assert client.delete(f"/v2/notebooks/{nb['id']}", headers=T).status_code == 200
     assert client.get(f"/v2/notebooks/{nb['id']}", headers=T).status_code == 404
+
+
+def test_notebooks_say_their_language(client):
+    py = {"nbformat": 4, "nbformat_minor": 5, "metadata": {"kernelspec": {"name": "python3", "language": "python", "display_name": "Python 3"}},
+          "cells": [{"cell_type": "code", "source": "1 + 1", "metadata": {}, "outputs": [], "execution_count": None}]}
+    r_nb = {**py, "metadata": {"kernelspec": {"name": "ir", "language": "R", "display_name": "R"}}}
+    a = client.post("/v2/notebooks", headers=T, json={"name": "Py", "notebook": py}).json()
+    b = client.post("/v2/notebooks", headers=T, json={"name": "R one", "notebook": r_nb}).json()
+    c = client.post("/v2/notebooks", headers=T, json={"name": "SQL one", "notebook": NB}).json()
+    assert (a["language"], b["language"], c["language"]) == ("python", "r", "sql")
+    langs = {n["name"]: n["language"] for n in client.get("/v2/notebooks", headers=T).json()}
+    assert langs["Py"] == "python" and langs["R one"] == "r" and langs["SQL one"] == "sql"
+    assert client.get(f"/v2/notebooks/{b['id']}", headers=T).json()["language"] == "r"

@@ -83,6 +83,11 @@ if ! gcloud secrets describe engine-token >/dev/null 2>&1; then
   openssl rand -hex 32 | tr -d '\n' | gcloud secrets create engine-token --data-file=- --replication-policy=automatic >/dev/null
 fi
 gcloud secrets add-iam-policy-binding engine-token --member="serviceAccount:$SA" --role=roles/secretmanager.secretAccessor >/dev/null
+# Signs the short-lived, one-workspace keys given to notebook kernels and scripts.
+if ! gcloud secrets describe engine-workspace-key >/dev/null 2>&1; then
+  openssl rand -hex 32 | tr -d '\n' | gcloud secrets create engine-workspace-key --data-file=- --replication-policy=automatic >/dev/null
+fi
+gcloud secrets add-iam-policy-binding engine-workspace-key --member="serviceAccount:$SA" --role=roles/secretmanager.secretAccessor >/dev/null
 
 # ---------------------------------------------------------------- deploy
 say "Building and deploying the engine (Cloud Build; about 10–15 minutes the first time)"
@@ -91,7 +96,7 @@ gcloud run deploy "$SERVICE" --source . --region "$REGION" --service-account "$S
   --cpu 2 --memory 4Gi --min-instances 0 --max-instances 2 --concurrency 8 --timeout 3600 \
   --allow-unauthenticated --quiet \
   --set-env-vars "ENGINE_STORAGE=${BUCKET}/engine,ENGINE_LOG_FORMAT=json,ENGINE_SCHEDULER=0,ENGINE_REQUIRE_TENANT=${ENGINE_REQUIRE_TENANT:-1},ENGINE_TENANT_MAX_MB=${ENGINE_TENANT_MAX_MB:-1024}" \
-  --set-secrets "ENGINE_TOKEN=engine-token:latest"
+  --set-secrets "ENGINE_TOKEN=engine-token:latest,ENGINE_WORKSPACE_KEY=engine-workspace-key:latest"
 URL=$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')
 TOKEN=$(gcloud secrets versions access latest --secret=engine-token)
 
