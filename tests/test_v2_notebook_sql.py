@@ -1,0 +1,92 @@
+"""Notebook SQL over the workspace catalog, and notebooks stored per workspace."""
+T = {"X-Engine-Tenant": "org-nbsql"}
+OTHER = {"X-Engine-Tenant": "org-nbsql-other"}
+
+
+def table(client, name, rows, base=None, headers=T):
+    ds = client.post("/v2/datasets", json={"name": name, "rows": rows}, headers=headers).json()["id"]
+    r = client.post(f"/v2/catalog/datasets/{name}/versions", headers=headers, json={"dataset_id": ds, "base": base, "label": "set"})
+    assert r.status_code == 200, r.text
+    return r.json()["version"]
+
+
+def q(client, sql, headers=T, **extra):
+    return client.post("/v2/catalog/query", headers=headers, json={"sql": sql, **extra})
+
+
+def test_join_across_named_tables_reports_versions(client):
+    table(client, "sales", [{"customer_id": 1, "amount": 10.0}, {"customer_id": 2, "amount": 5.0}, {"customer_id": 1, "amount": 2.5}])
+    table(client, "customers", [{"id": 1, "region": "north"}, {"id": 2, "region": "south"}])
+    r = q(client, "SELECT c.region, SUM(s.amount) AS revenue FROM sales s JOIN customers c ON s.customer_id = c.id "
+                  "GROUP BY c.region ORDER BY revenue DESC")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["columns"] == ["region", "revenue"] and body["rows"] == [{"region": "north", "revenue": 12.5},
+                                                                        {"region": "south", "revenue": 5.0}]
+    assert body["read"] == {"sales": 1, "customers": 1} and body["where"] == "cloud" and len(body["types"]) == 2
+
+
+def test_pinned_versions_and_latest(client):
+    table(client, "metrics", [{"v": 1}])
+    table(client, "metrics", [{"v": 1}, {"v": 2}], base=1)
+    assert q(client, "SELECT COUNT(*) AS n FROM metrics").json()["rows"] == [{"n": 2}]
+    pinned = q(client, "SELECT COUNT(*) AS n FROM metrics", versions={"metrics": 1}).json()
+    assert pinned["rows"] == [{"n": 1}] and pinned["read"] == {"metrics": 1}
+
+
+def test_read_only_and_clear_errors(client):
+    table(client, "safe", [{"a": 1}])
+    for bad in ["DROP TABLE safe", "SELECT 1; SELECT 2", "COPY safe TO '/tmp/x.csv'", "SELECT * FROM read_csv('/etc/passwd')",
+                "ATTACH 'x.db'", "INSERT INTO safe VALUES (2)"]:
+        r = q(client, bad)
+        assert r.status_code == 400, bad
+    r = q(client, "SELECT * FROM nowhere")
+    assert r.status_code == 400 and "no table named" in r.json()["detail"]
+
+
+def test_limit_and_truncation(client):
+    table(client, "big", [{"i": i} for i in range(50)])
+    r = q(client, "SELECT * FROM big", limit=10).json()
+    assert len(r["rows"]) == 10 and r["truncated"] is True
+
+
+def test_save_as_creates_a_notebook_version_with_its_sql(client):
+    table(client, "orders", [{"x": i} for i in range(10)])
+    seq = client.get("/v2/catalog/changes", headers=T).json()["seq"]
+    r = q(client, "SELECT * FROM orders WHERE x >= 5", save_as="orders", save_base=1, save_label="Kept x ≥ 5", origin="nb-1").json()
+    assert r["saved"]["name"] == "orders" and r["saved"]["version"] == 2 and r["saved"]["rows"] == 5
+    v = client.get("/v2/catalog/datasets/orders?version=2", headers=T).json()
+    assert v["surface"] == "notebook" and v["code"] == "SELECT * FROM orders WHERE x >= 5" and v["label"] == "Kept x ≥ 5"
+    ev = client.get(f"/v2/catalog/changes?after={seq}", headers=T).json()["events"]
+    assert any(e["kind"] == "dataset.version" and e["origin"] == "nb-1" for e in ev)
+    # Building on an old version is refused, as everywhere.
+    stale = q(client, "SELECT * FROM orders", save_as="orders", save_base=1)
+    assert stale.status_code == 409 and stale.json()["code"] == "version_conflict"
+
+
+def test_tables_are_private_to_the_workspace(client):
+    table(client, "secret_tbl", [{"s": 1}])
+    assert q(client, "SELECT * FROM secret_tbl", headers=OTHER).status_code == 400
+
+
+NB = {"nbformat": 4, "nbformat_minor": 5, "metadata": {"studio": {"kind": "sql"}},
+      "cells": [{"cell_type": "code", "source": "SELECT 1", "metadata": {"language": "sql"}, "outputs": [], "execution_count": None}]}
+
+
+def test_notebook_storage_with_revisions(client):
+    r = client.post("/v2/notebooks", headers=T, json={"name": "Churn analysis", "notebook": NB})
+    assert r.status_code == 200, r.text
+    nb = r.json()
+    assert nb["revision"] == 1 and nb["cells"] == 1
+    got = client.get(f"/v2/notebooks/{nb['id']}", headers=T).json()
+    assert got["notebook"]["cells"][0]["source"] == "SELECT 1"
+    r = client.put(f"/v2/notebooks/{nb['id']}", headers=T, json={"name": "Churn analysis", "notebook": NB, "base_revision": 1})
+    assert r.json()["revision"] == 2
+    stale = client.put(f"/v2/notebooks/{nb['id']}", headers=T, json={"name": "x", "notebook": NB, "base_revision": 1})
+    assert stale.status_code == 409 and stale.json()["code"] == "notebook_conflict"
+    assert any(n["id"] == nb["id"] for n in client.get("/v2/notebooks", headers=T).json())
+    assert client.get(f"/v2/notebooks/{nb['id']}", headers=OTHER).status_code == 404
+    bad = client.post("/v2/notebooks", headers=T, json={"name": "x", "notebook": {"cells": []}})
+    assert bad.status_code == 422
+    assert client.delete(f"/v2/notebooks/{nb['id']}", headers=T).status_code == 200
+    assert client.get(f"/v2/notebooks/{nb['id']}", headers=T).status_code == 404

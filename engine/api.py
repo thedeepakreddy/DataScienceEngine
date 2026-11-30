@@ -469,6 +469,186 @@ def catalog_changes(after: int = 0, wait: float = 0) -> dict[str, Any]:
     return state.catalog.changes(after=max(0, after), wait=wait)
 
 
+# ---- notebook SQL over the catalog: every named dataset is a table ----
+class CatalogQueryBody(BaseModel):
+    sql: str = Field(..., max_length=100_000)
+    limit: int = Field(1000, ge=1, le=10_000)
+    versions: dict[str, int] = Field(default_factory=dict, description="Pin tables to versions, e.g. {\"sales\": 4}; others use the current version.")
+    save_as: str | None = Field(None, max_length=64, description="Also save the full result as a new version of this named dataset.")
+    save_base: int | None = Field(None, ge=0, description="The version of save_as this builds on (null for a new name).")
+    save_label: str | None = Field(None, max_length=200)
+    origin: str | None = Field(None, max_length=80)
+    force: bool = False
+
+
+@router.post("/catalog/query")
+def catalog_query(body: CatalogQueryBody, request: Request) -> dict[str, Any]:
+    """A read-only DuckDB query where each named dataset in the workspace is a table (at its current version,
+    or a pinned one). Reports which versions it read. With `save_as`, the full result also becomes a new
+    version of that dataset, recorded as made in a notebook with this SQL."""
+    import re as _re
+
+    import duckdb
+
+    from .datasets import _BLOCKED_SQL, _lit
+
+    text = body.sql.strip().rstrip(";").strip()
+    if not text:
+        raise EngineError("Write a query, for example: SELECT * FROM sales LIMIT 10")
+    if ";" in text or _BLOCKED_SQL.search(text):
+        raise EngineError("Notebook SQL is read-only: one SELECT (or WITH … SELECT) query at a time.", 400, "read_only")
+    try:
+        stmts = duckdb.extract_statements(text)
+    except duckdb.Error as err:
+        raise EngineError(f"The query has an error: {err}", 400, "sql_error") from err
+    if len(stmts) != 1 or stmts[0].type != duckdb.StatementType.SELECT:
+        raise EngineError("Notebook SQL is read-only: one SELECT (or WITH … SELECT) query at a time.", 400, "read_only")
+    snap = state.catalog.state()["datasets"]
+    used: dict[str, int] = {}
+    con = duckdb.connect()
+    started = time.perf_counter()
+    try:
+        for name in snap:
+            if _re.search(rf"(?<![A-Za-z0-9_]){_re.escape(name)}(?![A-Za-z0-9_])", text, _re.IGNORECASE):
+                rec = state.catalog.resolve(name, body.versions.get(name))
+                path = state.datasets.path(rec["datasetId"])
+                con.execute(f'CREATE VIEW "{name}" AS SELECT * FROM read_parquet({_lit(path)})')
+                used[name] = rec["version"]
+        cap = body.limit
+        try:
+            rel = con.sql(f"SELECT * FROM ({text}) AS q LIMIT {cap + 1}")
+            df = rel.df()
+            types = [str(t) for t in rel.types]
+        except duckdb.Error as err:
+            missing = _re.search(r"Table with name (\w+) does not exist", str(err))
+            hint = f" There is no table named “{missing.group(1)}” in this project." if missing else ""
+            raise EngineError(f"The query has an error: {str(err).splitlines()[0]}{hint}", 400, "sql_error") from err
+        ms = round((time.perf_counter() - started) * 1000, 1)
+        from .core import records
+
+        out: dict[str, Any] = {"columns": [str(c) for c in df.columns], "types": types, "rows": records(df, cap),
+                               "truncated": len(df) > cap, "read": used, "ms": ms, "where": "cloud"}
+        if body.save_as:
+            from .catalog import valid_name
+
+            valid_name(body.save_as)
+            tmp = tempfile.NamedTemporaryFile(suffix=".parquet", delete=False).name
+            try:
+                con.execute(f"COPY ({text}) TO {_lit(tmp)} (FORMAT parquet, COMPRESSION zstd)")
+            except duckdb.Error as err:
+                os.unlink(tmp)
+                raise EngineError(f"Couldn't save the result: {err}", 400, "sql_error") from err
+            meta = state.datasets._register(tmp, body.save_as, {"kind": "notebook-sql", "sql": text[:2000], "read": used})
+            v = state.catalog.add_version(
+                body.save_as, meta["id"], body.save_base, label=body.save_label or "Saved from a notebook query",
+                surface="notebook", actor=request.headers.get("x-engine-user"), origin=body.origin, code=text, rows=meta.get("rows"),
+                columns=meta.get("columns"), force=body.force)
+            out["saved"] = {"name": body.save_as, "version": v["version"], "datasetId": meta["id"], "rows": meta.get("rows")}
+        return out
+    finally:
+        con.close()
+
+
+# ---- notebooks, stored per workspace (Jupyter format, revision-checked) ----
+NB_ID = re.compile(r"^nb_[0-9a-f]{16}$")
+NB_MAX_BYTES = 5 * 1024 * 1024
+
+
+class NotebookBody(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    notebook: dict[str, Any] = Field(..., description="The notebook in Jupyter (nbformat 4) JSON.")
+    base_revision: int | None = Field(None, ge=0, description="The revision this edit builds on; refused if someone saved since.")
+    origin: str | None = Field(None, max_length=80)
+
+
+def _nb_key(nb_id: str) -> str:
+    if not NB_ID.fullmatch(nb_id or ""):
+        raise EngineError("That isn't a notebook id.", 404, "not_found")
+    return f"notebooks/{nb_id}.json"
+
+
+def _nb_check(nb: dict[str, Any]) -> bytes:
+    import json as _json
+
+    if nb.get("nbformat") != 4 or not isinstance(nb.get("cells"), list):
+        raise EngineError("A notebook must be Jupyter nbformat 4 JSON with a cells list.", 422, "bad_notebook")
+    raw = _json.dumps(nb).encode()
+    if len(raw) > NB_MAX_BYTES:
+        raise EngineError("The notebook is larger than 5 MB; clear large outputs and try again.", 413, "too_large")
+    return raw
+
+
+@router.get("/notebooks")
+def list_notebooks() -> list[dict[str, Any]]:
+    import json as _json
+
+    out = []
+    for key in state.storage.list("notebooks"):
+        if key.endswith(".json"):
+            try:
+                rec = _json.loads(state.storage.get(key))
+                out.append({k: rec[k] for k in ("id", "name", "revision", "updatedAt", "updatedBy", "cells") if k in rec})
+            except (FileNotFoundError, ValueError):
+                continue
+    return sorted(out, key=lambda r: r.get("updatedAt") or "", reverse=True)
+
+
+@router.get("/notebooks/{nb_id}")
+def get_notebook(nb_id: str) -> dict[str, Any]:
+    import json as _json
+
+    data, _ = state.storage.get_versioned(_nb_key(nb_id))
+    if data is None:
+        raise EngineError(f"Notebook {nb_id} wasn't found.", 404, "not_found")
+    return _json.loads(data)
+
+
+@router.post("/notebooks")
+def create_notebook(body: NotebookBody, request: Request) -> dict[str, Any]:
+    return _save_notebook("nb_" + uuid.uuid4().hex[:16], body, request, create=True)
+
+
+@router.put("/notebooks/{nb_id}")
+def save_notebook(nb_id: str, body: NotebookBody, request: Request) -> dict[str, Any]:
+    return _save_notebook(nb_id, body, request, create=False)
+
+
+def _save_notebook(nb_id: str, body: NotebookBody, request: Request, create: bool) -> dict[str, Any]:
+    import json as _json
+
+    from .core import now_iso
+
+    key = _nb_key(nb_id)
+    _nb_check(body.notebook)
+    data, token = state.storage.get_versioned(key)
+    current = _json.loads(data) if data else None
+    if create and current:
+        raise EngineError("That notebook already exists.", 409, "exists")
+    if not create and current is None:
+        raise EngineError(f"Notebook {nb_id} wasn't found.", 404, "not_found")
+    revision = (current or {}).get("revision", 0)
+    if not create and body.base_revision != revision:
+        raise EngineError(f"This notebook was saved somewhere else since (now revision {revision}). Reload it first.", 409,
+                          "notebook_conflict")
+    rec = {"id": nb_id, "name": body.name, "revision": revision + 1, "updatedAt": now_iso(),
+           "updatedBy": request.headers.get("x-engine-user"), "cells": len(body.notebook.get("cells", [])), "notebook": body.notebook}
+    if not state.storage.put_if(key, _json.dumps(rec).encode(), token):
+        raise EngineError("This notebook was saved somewhere else at the same moment. Reload it first.", 409, "notebook_conflict")
+    state.catalog.note("notebook.saved", notebookId=nb_id, name=body.name, revision=rec["revision"], origin=body.origin,
+                       actor=rec["updatedBy"])
+    return {k: rec[k] for k in ("id", "name", "revision", "updatedAt", "updatedBy", "cells")}
+
+
+@router.delete("/notebooks/{nb_id}")
+def delete_notebook(nb_id: str) -> dict[str, Any]:
+    key = _nb_key(nb_id)
+    if not state.storage.exists(key):
+        raise EngineError(f"Notebook {nb_id} wasn't found.", 404, "not_found")
+    state.storage.delete(key)
+    state.catalog.note("notebook.deleted", notebookId=nb_id)
+    return {"deleted": nb_id}
+
+
 # ---- jobs ----
 @router.get("/jobs")
 def list_jobs(limit: int = 50) -> list[dict[str, Any]]:
