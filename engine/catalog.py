@@ -111,6 +111,72 @@ class Catalog:
         return {"name": name, "from": frm, "to": to, "common": common, "steps": steps, "undone": undone,
                 "complete": common is not None or not frm}
 
+    def lineage(self, models: list[dict[str, Any]] | None = None, notebooks: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        """What each table was made from, and what is out of date: a table whose inputs have newer
+        versions (or are out of date themselves), models trained on an older version, and notebook
+        cells that read one. `order` lists tables inputs-first, the order to update them in."""
+        st = self.state()
+        ds = st["datasets"]
+        heads = {n: d["head"] for n, d in ds.items()}
+        where_id: dict[str, tuple[str, int]] = {}
+        for n, d in ds.items():
+            for v in d["versions"]:
+                where_id.setdefault(v["datasetId"], (n, v["version"]))
+        cur = {n: next((v for v in d["versions"] if v["version"] == d["head"]), {}) for n, d in ds.items()}
+        inputs = {n: {k: int(x) for k, x in (c.get("inputs") or {}).items() if k in heads} for n, c in cur.items()}
+
+        order: list[str] = []
+        state_: dict[str, int] = {}  # 1 visiting, 2 done (a cycle is cut where it closes)
+
+        def visit(n: str) -> None:
+            if state_.get(n):
+                return
+            state_[n] = 1
+            for k in sorted(inputs.get(n, {})):
+                visit(k)
+            state_[n] = 2
+            order.append(n)
+
+        for n in sorted(ds):
+            visit(n)
+        out_of_date: set[str] = set()
+        tables = []
+        by_name: dict[str, dict[str, Any]] = {}
+        for n in order:
+            c = cur[n]
+            op = c.get("operation") or {}
+            stale = [{"name": k, "used": v, "now": heads[k]} for k, v in sorted(inputs[n].items()) if heads[k] != v]
+            upstream = sorted(k for k in inputs[n] if k in out_of_date)
+            if stale or upstream:
+                out_of_date.add(n)
+            t = {"name": n, "head": heads[n], "label": c.get("label"), "surface": c.get("surface"), "actor": c.get("actor"),
+                 "codeLanguage": c.get("codeLanguage"), "inputs": inputs[n], "staleInputs": stale, "upstreamOutOfDate": upstream,
+                 "outOfDate": n in out_of_date,
+                 "notebook": op.get("notebook") if isinstance(op, dict) and op.get("kind") == "notebook-cell" else None,
+                 "cell": op.get("cell") if isinstance(op, dict) and op.get("kind") == "notebook-cell" else None,
+                 # Made by SQL alone: the engine can make it again from the latest inputs.
+                 "refreshable": c.get("codeLanguage") == "sql" and bool(c.get("code"))}
+            tables.append(t)
+            by_name[n] = t
+        mods = []
+        for m in models or []:
+            hit = where_id.get(((m.get("trainedOn") or {}).get("dataset")) or "")
+            if not hit:
+                continue
+            name, version = hit
+            mods.append({"id": m.get("id"), "name": m.get("name"), "version": m.get("version"), "stage": m.get("stage"),
+                         "table": name, "trainedOn": version, "now": heads.get(name),
+                         "outOfDate": heads.get(name) != version or name in out_of_date})
+        nbs = []
+        for nb in notebooks or []:
+            stale_cells = [c for c in nb.get("cells", [])
+                           if any(heads.get(k) is not None and heads[k] != v for k, v in (c.get("reads") or {}).items())]
+            nbs.append({"id": nb.get("id"), "name": nb.get("name"), "language": nb.get("language"),
+                        "reads": sorted({k for c in nb.get("cells", []) for k in (c.get("reads") or {})}),
+                        "outOfDateCells": len(stale_cells), "cells": [c.get("id") for c in stale_cells][:50]})
+        return {"seq": st["seq"], "order": order, "tables": tables, "models": mods, "notebooks": nbs,
+                "outOfDate": sorted(out_of_date)}
+
     def changes(self, after: int = 0, wait: float = 0.0, poll: float = 2.0) -> dict[str, Any]:
         """Activity after `seq`; waits up to `wait` seconds for something new."""
         deadline = time.monotonic() + max(0.0, min(wait, 55.0))

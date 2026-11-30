@@ -103,3 +103,44 @@ def test_notebooks_say_their_language(client):
     langs = {n["name"]: n["language"] for n in client.get("/v2/notebooks", headers=T).json()}
     assert langs["Py"] == "python" and langs["R one"] == "r" and langs["SQL one"] == "sql"
     assert client.get(f"/v2/notebooks/{b['id']}", headers=T).json()["language"] == "r"
+
+
+def test_lineage_and_refresh_downstream(client):
+    """orders → order_totals (SQL) → top_regions (SQL); a model and a notebook cell on orders.
+    A new orders version puts everything downstream out of date; refreshing in order fixes it."""
+    H = {"X-Engine-Tenant": "org-lineage"}
+    table(client, "orders", [{"region": "N", "amount": 10}, {"region": "S", "amount": 5}, {"region": "N", "amount": 1}], headers=H)
+    assert q(client, "SELECT region, SUM(amount) AS total FROM orders GROUP BY region", headers=H,
+             save_as="order_totals", save_label="totals").status_code == 200
+    assert q(client, "SELECT region FROM order_totals WHERE total > 6", headers=H, save_as="top_regions").status_code == 200
+    nb = {"nbformat": 4, "nbformat_minor": 5, "metadata": {"kernelspec": {"name": "python3", "language": "python", "display_name": "Python 3"}},
+          "cells": [{"cell_type": "code", "id": "c1", "source": "df = studio.table('orders')", "outputs": [], "execution_count": 1,
+                     "metadata": {"studio": {"reads": {"orders": 1}}}},
+                    {"cell_type": "code", "id": "c2", "source": "old = studio.table('orders', version=1)", "outputs": [], "execution_count": 2,
+                     "metadata": {"studio": {"kept": {"orders": 1}}}}]}
+    client.post("/v2/notebooks", headers=H, json={"name": "Orders work", "notebook": nb})
+    lin = client.get("/v2/catalog/lineage", headers=H).json()
+    assert lin["order"] == ["orders", "order_totals", "top_regions"] and lin["outOfDate"] == []
+    t = {x["name"]: x for x in lin["tables"]}
+    assert t["order_totals"]["inputs"] == {"orders": 1} and t["order_totals"]["refreshable"] is True
+    assert lin["notebooks"][0]["outOfDateCells"] == 0
+
+    table(client, "orders", [{"region": "N", "amount": 10}, {"region": "S", "amount": 50}], base=1, headers=H)
+    lin = client.get("/v2/catalog/lineage", headers=H).json()
+    t = {x["name"]: x for x in lin["tables"]}
+    assert lin["outOfDate"] == ["order_totals", "top_regions"]
+    assert t["order_totals"]["staleInputs"] == [{"name": "orders", "used": 1, "now": 2}]
+    assert t["top_regions"]["staleInputs"] == [] and t["top_regions"]["upstreamOutOfDate"] == ["order_totals"]
+    assert lin["notebooks"][0]["outOfDateCells"] == 1 and lin["notebooks"][0]["cells"] == ["c1"]   # the kept read isn't
+
+    # Update downstream, inputs first: the engine re-runs each table's SQL on the latest versions.
+    r = client.post("/v2/catalog/datasets/order_totals/refresh", headers=H, json={"base": 1}).json()
+    assert r["version"] == 2 and r["read"] == {"orders": 2} and r["label"] == "Refreshed: orders v1 → v2"
+    assert client.get("/v2/catalog/lineage", headers=H).json()["outOfDate"] == ["top_regions"]
+    client.post("/v2/catalog/datasets/top_regions/refresh", headers=H, json={})
+    assert client.get("/v2/catalog/lineage", headers=H).json()["outOfDate"] == []
+    rows = q(client, "SELECT * FROM top_regions ORDER BY region", headers=H).json()["rows"]
+    assert rows == [{"region": "N"}, {"region": "S"}]                       # S now totals 50: real data
+    # Refusals: a stale base, and a table that SQL didn't make.
+    assert client.post("/v2/catalog/datasets/order_totals/refresh", headers=H, json={"base": 1}).json()["code"] == "version_conflict"
+    assert client.post("/v2/catalog/datasets/orders/refresh", headers=H, json={}).json()["code"] == "not_refreshable"

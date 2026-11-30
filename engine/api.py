@@ -603,6 +603,74 @@ def catalog_query(body: CatalogQueryBody, request: Request) -> dict[str, Any]:
         con.close()
 
 
+class RefreshBody(BaseModel):
+    base: int | None = Field(None, ge=1, description="The version being refreshed; refused if the table moved on since.")
+    origin: str | None = Field(None, max_length=80)
+
+
+@router.post("/catalog/datasets/{name}/refresh")
+def catalog_refresh(name: str, body: RefreshBody, request: Request) -> dict[str, Any]:
+    """Makes a table again from the latest versions of the tables it was made from, by re-running the
+    SQL that made it. Only for tables made by SQL; a table made in a notebook cell is updated by
+    re-running that notebook."""
+    d = state.catalog.dataset(name)
+    cur = d["current"] or {}
+    rec = state.catalog.resolve(name, cur.get("version"))
+    if rec.get("codeLanguage") != "sql" or not rec.get("code"):
+        raise EngineError(f"“{name}” wasn't made by SQL, so the engine can't make it again by itself.", 400, "not_refreshable")
+    base = body.base or d["head"]
+    if base != d["head"]:
+        raise EngineError(f"“{name}” changed since your version {base}: it is now at version {d['head']}.", 409, "version_conflict")
+    heads = {k["name"]: k["head"] for k in state.catalog.snapshot()["datasets"]}
+    moved = [f"{k} v{v} → v{heads[k]}" for k, v in sorted((rec.get("inputs") or {}).items()) if heads.get(k) not in (None, v)]
+    q = CatalogQueryBody(sql=rec["code"], limit=1, save_as=name, save_base=base, origin=body.origin,
+                         save_label=("Refreshed: " + ", ".join(moved)) if moved else "Refreshed")
+    out = catalog_query(q, request)
+    return {"name": name, **out["saved"], "read": out["read"], "label": q.save_label}
+
+
+def _notebook_reads(nb: dict[str, Any]) -> list[dict[str, Any]]:
+    """Each code cell's table reads as a notebook stored them (SQL: output.read minus pins;
+    Jupyter: reads, counting a table the cell also saved at the version it saved)."""
+    cells = []
+    for c in nb.get("cells") or []:
+        if not isinstance(c, dict) or c.get("cell_type") != "code":
+            continue
+        st = (c.get("metadata") or {}).get("studio") or {}
+        reads: dict[str, int] = {}
+        if isinstance(st.get("output"), dict):
+            pins = st.get("pins") or {}
+            reads = {k: v for k, v in (st["output"].get("read") or {}).items() if k not in pins}
+        elif isinstance(st.get("reads"), dict):
+            reads = dict(st["reads"])
+            for w in st.get("writes") or []:
+                if isinstance(w, dict) and w.get("name") in reads:
+                    reads[w["name"]] = max(reads[w["name"]], int(w.get("version") or 0))
+        reads = {k: int(v) for k, v in reads.items() if isinstance(k, str) and isinstance(v, int)}
+        if reads:
+            cells.append({"id": c.get("id"), "reads": reads})
+    return cells
+
+
+@router.get("/catalog/lineage")
+def catalog_lineage() -> dict[str, Any]:
+    """What every table was made from, and what is out of date: tables whose inputs moved on (directly or
+    further up), models trained on an older version, and notebook cells that read an older version."""
+    import json as _json
+
+    notebooks = []
+    for key in state.storage.list("notebooks"):
+        if key.endswith(".json"):
+            try:
+                rec = _json.loads(state.storage.get(key))
+            except (FileNotFoundError, ValueError):
+                continue
+            nb = rec.get("notebook") or {}
+            notebooks.append({"id": rec.get("id"), "name": rec.get("name"), "language": rec.get("language") or _nb_language(nb),
+                              "cells": _notebook_reads(nb)})
+    return state.catalog.lineage(models=state.models.list(), notebooks=notebooks)
+
+
 # ---- notebooks, stored per workspace (Jupyter format, revision-checked) ----
 NB_ID = re.compile(r"^nb_[0-9a-f]{16}$")
 NB_MAX_BYTES = 5 * 1024 * 1024

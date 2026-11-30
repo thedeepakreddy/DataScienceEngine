@@ -182,3 +182,19 @@ def test_history_says_what_changed_with_code_and_undos(client):
     assert client.get("/v2/catalog/datasets/h/history?from=1&to=9", headers=T).status_code == 404
     snap = client.get("/v2/catalog/datasets/h", headers=T).json()
     assert snap["versions"][2]["inputs"] == {"calendar": 3}
+
+
+def test_lineage_flags_models_trained_on_an_older_version(tmp_path):
+    from engine.catalog import Catalog
+    from engine.storage import LocalStorage
+
+    cat = Catalog(LocalStorage(str(tmp_path)))
+    cat.add_version("churn", "ds_a", None, label="import")
+    cat.add_version("churn", "ds_b", 1, label="cleaned")
+    lin = cat.lineage(models=[{"id": "m1", "name": "churn-model", "version": 3, "trainedOn": {"dataset": "ds_a"}},
+                              {"id": "m2", "trainedOn": {"dataset": "ds_b"}}, {"id": "m3", "trainedOn": {"dataset": "elsewhere"}}])
+    assert [(m["id"], m["trainedOn"], m["now"], m["outOfDate"]) for m in lin["models"]] == [("m1", 1, 2, True), ("m2", 2, 2, False)]
+    # A cycle (a table made from one made from it) doesn't hang the order.
+    cat.add_version("a", "ds_c", None, label="x", inputs={"b": 1})
+    cat.add_version("b", "ds_d", None, label="y", inputs={"a": 1})
+    assert sorted(cat.lineage()["order"]) == ["a", "b", "churn"]
