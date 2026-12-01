@@ -118,7 +118,9 @@ def build() -> tuple[str, str]:
         catalogue.append({"name": c.name, "area": c.area, "title": c.title, "summary": c.summary, "needsDataset": c.needs_dataset,
                           "heavy": c.heavy, "cacheable": c.cacheable, "tags": c.tags})
     spec = main.app.openapi()
-    routes = sorted({(m.upper(), path) for path, ops in spec["paths"].items() if path.startswith("/v2") for m in ops}, key=lambda x: (x[1], x[0]))
+    # The owner area (/v2/owner) is for the studio's server only, never a browser client.
+    routes = sorted({(m.upper(), path) for path, ops in spec["paths"].items() if path.startswith("/v2") and not path.startswith("/v2/owner")
+                     for m in ops}, key=lambda x: (x[1], x[0]))
     areas = sorted({c.area for c in caps})
     body = "\n\n".join([
         f"export const ENGINE_VERSION = {lit(ENGINE_VERSION)};",

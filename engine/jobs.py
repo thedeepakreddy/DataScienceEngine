@@ -86,6 +86,13 @@ class Jobs:
                 job.update(status="failed", error={"message": err.message, "code": err.code}, message="Failed")
             except Exception as err:  # noqa: BLE001 - a job must always end in a recorded state
                 log.error("job %s failed: %s", job_id, traceback.format_exc())
+                try:
+                    from . import ENGINE_VERSION
+                    from .owner import record_engine_error
+                    from .tenancy import current_tenant
+                    record_engine_error(f"{kind}: {type(err).__name__}: {err}", path=f"job {kind}", tenant=current_tenant(), exc=err, version=ENGINE_VERSION)
+                except Exception:  # noqa: BLE001
+                    pass
                 job.update(status="failed", error={"message": f"Unexpected error: {err}", "code": "internal"}, message="Failed")
             job["finishedAt"] = now_iso()
             self._save(self.public(job))

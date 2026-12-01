@@ -198,6 +198,7 @@ class TenantMiddleware:
         except EngineError as err:
             return await JSONResponse({"detail": err.message, "code": err.code}, status_code=err.status)(scope, receive, send)
         if tenant is None and require_tenant() and path.startswith("/v2") and path not in TENANT_FREE_PATHS \
+                and not path.startswith("/v2/owner/") \
                 and scope.get("method") != "OPTIONS":
             return await JSONResponse({"detail": "This engine keeps every workspace separate: send X-Engine-Tenant.",
                                        "code": "tenant_required"}, status_code=400)(scope, receive, send)
@@ -219,7 +220,7 @@ class AuditMiddleware(BaseHTTPMiddleware):
             return response
         finally:
             # Checks for news (the live channel asks about once a second) aren't actions worth auditing.
-            quiet = request.method == "GET" and request.url.path in ("/v2/audit", "/v2/catalog/changes")
+            quiet = (request.method == "GET" and request.url.path in ("/v2/audit", "/v2/catalog/changes")) or request.url.path.startswith("/v2/owner/")
             if request.url.path.startswith("/v2") and request.method != "OPTIONS" and not quiet:
                 try:
                     state.audit.record({"method": request.method, "path": request.url.path, "status": status,
@@ -232,6 +233,15 @@ class AuditMiddleware(BaseHTTPMiddleware):
 
 def engine_error_response(_: Request, err: EngineError) -> JSONResponse:
     return JSONResponse({"detail": err.message, "code": err.code}, status_code=err.status)
+
+
+def unexpected_error_response(request: Request, err: Exception) -> JSONResponse:
+    """An engine bug: kept, with its stack, for the owner's Errors page; the caller gets a plain 500."""
+    from .owner import record_engine_error
+    log.exception("unexpected error on %s %s", request.method, request.url.path)
+    record_engine_error(f"{type(err).__name__}: {err}", path=f"{request.method} {request.url.path}", tenant=current_tenant(), exc=err,
+                        version=ENGINE_VERSION)
+    return JSONResponse({"detail": "The engine hit an unexpected error; it has been recorded.", "code": "internal"}, status_code=500)
 
 
 router = APIRouter(prefix="/v2", tags=["engine v2"])
@@ -930,6 +940,10 @@ def mount(app) -> None:
     app.add_middleware(AuditMiddleware)  # outside the token check, so rejected requests are recorded too
     app.add_middleware(TenantMiddleware)  # outermost, so the audit entry lands in the caller's own log
     app.add_exception_handler(EngineError, engine_error_response)
+    app.add_exception_handler(Exception, unexpected_error_response)
+    from . import owner
+    owner.bind(engine.base)
+    app.include_router(owner.router)
     app.include_router(router)
     app.include_router(mlops_router)
     if os.environ.get("ENGINE_SCHEDULER", "1") != "0":
