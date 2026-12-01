@@ -136,7 +136,7 @@ class OwnerStore:
                 u = doc.setdefault(e["acct"], {"first": e["t"], "last": e["t"], "devices": {}, "places": {}})
                 u["first"] = min(u["first"], e["t"])
                 u["last"] = max(u["last"], e["t"])
-                for k in ("name", "email", "provider", "ws"):
+                for k in ("name", "email", "provider", "ws", "avatar"):
                     if e.get(k):
                         u[k] = e[k]
                 if e.get("device"):
@@ -279,7 +279,7 @@ class OwnerStore:
         rows = []
         ql = q.lower().strip()
         for acct, u in users.items():
-            row = {"acct": acct, "name": u.get("name"), "email": u.get("email"), "provider": u.get("provider") or "anonymous",
+            row = {"acct": acct, "name": u.get("name"), "email": u.get("email"), "avatar": u.get("avatar"), "provider": u.get("provider") or "anonymous",
                    "city": u.get("city"), "country": u.get("country"), "first": u["first"], "last": u["last"],
                    "runs": runs[acct], "ai": ai[acct], "errors": errs[acct], "devices": len(u.get("devices", {})),
                    "risk": risky.get(acct, "low"), "suspended": st["suspended"].get(acct)}
@@ -305,7 +305,7 @@ class OwnerStore:
                 others[e["device"]].add(e["acct"])
         shared = sorted({a for d in u.get("devices", {}) for a in others.get(d, set())} - {acct})
         return {
-            "acct": acct, **{k: u.get(k) for k in ("name", "email", "provider", "ws", "city", "country", "first", "last")},
+            "acct": acct, **{k: u.get(k) for k in ("name", "email", "avatar", "provider", "ws", "city", "country", "first", "last")},
             "devices": [{"id": d, **v} for d, v in sorted(u.get("devices", {}).items(), key=lambda kv: -kv[1].get("last", 0))],
             "places": [{"city": p.split("|")[0] or None, "country": p.split("|")[1], "last": t} for p, t in sorted(u.get("places", {}).items(), key=lambda kv: -kv[1])],
             "counts": {"runs": counts["runs"], "ai": counts["ai"], "errors": counts["error"], "limited": counts["limit"]},

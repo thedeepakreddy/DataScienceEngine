@@ -106,3 +106,9 @@ def test_old_events_are_dropped_not_counted_as_now(client, owner):
     assert r.json() == {"stored": 1}
     users = client.get("/v2/owner/users", params={"q": "future"}, headers=owner).json()["users"]
     assert users[0]["last"] <= now_ms()
+
+
+def test_profile_picture_is_kept(client, owner):
+    client.post("/v2/owner/events", json={"events": [{"kind": "seen", "t": now_ms(), "acct": "email:pic@example.com", "avatar": "panda"}]}, headers=owner)
+    assert client.get("/v2/owner/users", params={"q": "pic@"}, headers=owner).json()["users"][0]["avatar"] == "panda"
+    assert client.get("/v2/owner/users/email:pic@example.com", headers=owner).json()["avatar"] == "panda"
