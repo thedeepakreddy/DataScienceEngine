@@ -144,3 +144,25 @@ def test_lineage_and_refresh_downstream(client):
     # Refusals: a stale base, and a table that SQL didn't make.
     assert client.post("/v2/catalog/datasets/order_totals/refresh", headers=H, json={"base": 1}).json()["code"] == "version_conflict"
     assert client.post("/v2/catalog/datasets/orders/refresh", headers=H, json={}).json()["code"] == "not_refreshable"
+
+
+def test_projects_are_revision_checked_and_join_the_lineage(client):
+    H = {"X-Engine-Tenant": "org-proj"}
+    table(client, "sales", [{"x": 1}], headers=H)
+    assert client.get("/v2/projects/sales", headers=H).json() == {"name": "sales", "revision": 0, "project": {}}
+    proj = {"pins": [{"id": "p1", "title": "Revenue", "tableVersion": 1}], "dashboards": [{"id": "d1", "name": "Main", "tableVersion": 1}], "runs": []}
+    r = client.put("/v2/projects/sales", headers=H, json={"project": proj, "base_revision": 0, "origin": "tab-a"})
+    assert r.status_code == 200 and r.json()["revision"] == 1
+    stale = client.put("/v2/projects/sales", headers=H, json={"project": proj, "base_revision": 0})
+    assert stale.status_code == 409 and stale.json()["code"] == "project_conflict"
+    assert client.get("/v2/projects", headers=H).json()[0] == {**client.get("/v2/projects", headers=H).json()[0], "name": "sales", "pins": 1, "dashboards": 1, "runs": 0}
+    ev = client.get("/v2/catalog/changes", headers=H).json()["events"]
+    assert any(e["kind"] == "project.saved" and e["name"] == "sales" and e["origin"] == "tab-a" for e in ev)
+    lin = client.get("/v2/catalog/lineage", headers=H).json()
+    assert lin["dashboards"] == [{"table": "sales", "now": 1, "items": 2, "outOfDate": []}]
+    table(client, "sales", [{"x": 2}], base=1, headers=H)            # the table moves on: the dashboard was built on v1
+    lin = client.get("/v2/catalog/lineage", headers=H).json()
+    assert [(i["kind"], i["builtOn"]) for i in lin["dashboards"][0]["outOfDate"]] == [("pin", 1), ("dashboard", 1)]
+    # Private to the workspace, and names must be table names.
+    assert client.get("/v2/projects/sales", headers={"X-Engine-Tenant": "org-other"}).json()["revision"] == 0
+    assert client.put("/v2/projects/no%20pe", headers=H, json={"project": {}}).status_code == 422

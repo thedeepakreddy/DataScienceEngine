@@ -672,7 +672,19 @@ def catalog_lineage() -> dict[str, Any]:
             nb = rec.get("notebook") or {}
             notebooks.append({"id": rec.get("id"), "name": rec.get("name"), "language": rec.get("language") or _nb_language(nb),
                               "cells": _notebook_reads(nb)})
-    return state.catalog.lineage(models=state.models.list(), notebooks=notebooks)
+    dashboards = []
+    for key in state.storage.list("projects"):
+        if key.endswith(".json"):
+            try:
+                rec = _json.loads(state.storage.get(key))
+            except (FileNotFoundError, ValueError):
+                continue
+            proj = rec.get("project") or {}
+            dashboards.append({"table": rec.get("name"), "pins": [{"id": p.get("id"), "title": p.get("title"), "tableVersion": p.get("tableVersion")}
+                                                                 for p in proj.get("pins") or [] if isinstance(p, dict)],
+                               "dashboards": [{"id": d.get("id"), "name": d.get("name"), "tableVersion": d.get("tableVersion")}
+                                              for d in proj.get("dashboards") or [] if isinstance(d, dict)]})
+    return state.catalog.lineage(models=state.models.list(), notebooks=notebooks, dashboards=dashboards)
 
 
 # ---- notebooks, stored per workspace (Jupyter format, revision-checked) ----
@@ -786,6 +798,74 @@ def delete_notebook(nb_id: str) -> dict[str, Any]:
     state.storage.delete(key)
     state.catalog.note("notebook.deleted", notebookId=nb_id)
     return {"deleted": nb_id}
+
+
+# ---- projects: the studio's work around a table (dashboards, pins, analysis history) ----
+PROJECT_MAX_BYTES = 8 * 1024 * 1024
+
+
+class ProjectBody(BaseModel):
+    project: dict[str, Any] = Field(..., description="The studio's work on this table: {pins, dashboards, runs}, each a list of items with an id.")
+    base_revision: int | None = Field(None, ge=0, description="The revision this builds on; refused if someone saved since.")
+    origin: str | None = Field(None, max_length=80)
+
+
+def _project_key(name: str) -> str:
+    from .catalog import valid_name
+
+    return f"projects/{valid_name(name)}.json"
+
+
+@router.get("/projects")
+def list_projects() -> list[dict[str, Any]]:
+    """Every table's saved studio work: revision, when, by whom, and how many items of each kind."""
+    import json as _json
+
+    out = []
+    for key in state.storage.list("projects"):
+        if key.endswith(".json"):
+            try:
+                rec = _json.loads(state.storage.get(key))
+            except (FileNotFoundError, ValueError):
+                continue
+            proj = rec.get("project") or {}
+            out.append({"name": rec.get("name"), "revision": rec.get("revision"), "updatedAt": rec.get("updatedAt"),
+                        "updatedBy": rec.get("updatedBy"), **{k: len(proj.get(k) or []) for k in ("pins", "dashboards", "runs")}})
+    return sorted(out, key=lambda r: r.get("updatedAt") or "", reverse=True)
+
+
+@router.get("/projects/{name}")
+def get_project(name: str) -> dict[str, Any]:
+    import json as _json
+
+    data, _ = state.storage.get_versioned(_project_key(name))
+    if data is None:
+        return {"name": name, "revision": 0, "project": {}}
+    return _json.loads(data)
+
+
+@router.put("/projects/{name}")
+def save_project(name: str, body: ProjectBody, request: Request) -> dict[str, Any]:
+    """Saves the studio's work on a table. Revision-checked like notebooks: a save that doesn't build on the
+    latest revision is refused (409 project_conflict), so the studio merges and saves again."""
+    import json as _json
+
+    from .core import now_iso
+
+    key = _project_key(name)
+    raw = _json.dumps(body.project).encode()
+    if len(raw) > PROJECT_MAX_BYTES:
+        raise EngineError("The project is larger than 8 MB; remove some pinned results or old analyses.", 413, "too_large")
+    data, token = state.storage.get_versioned(key)
+    revision = (_json.loads(data) if data else {}).get("revision", 0)
+    if (body.base_revision or 0) != revision:
+        raise EngineError(f"This project was saved somewhere else since (now revision {revision}).", 409, "project_conflict")
+    rec = {"name": name, "revision": revision + 1, "updatedAt": now_iso(), "updatedBy": request.headers.get("x-engine-user"),
+           "project": body.project}
+    if not state.storage.put_if(key, _json.dumps(rec).encode(), token):
+        raise EngineError("This project was saved somewhere else at the same moment.", 409, "project_conflict")
+    state.catalog.note("project.saved", name=name, revision=rec["revision"], origin=body.origin, actor=rec["updatedBy"])
+    return {k: rec[k] for k in ("name", "revision", "updatedAt", "updatedBy")}
 
 
 # ---- jobs ----

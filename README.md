@@ -192,6 +192,7 @@ Several screens (a web app, notebooks, agents) can work on the same data without
 - **No silent overwrites:** each write states the version it was based on (`base`); if the head moved, it is refused with `409 version_conflict` unless `force` is set (and logged).
 - **Undo:** `POST /v2/catalog/datasets/{name}/head` moves the current version.
 - **How each version was made:** a version can record its operation, its code (`code`, `code_language`: SQL, Python or R) and the other tables it was made from (`inputs`, its lineage). `GET /v2/catalog/datasets/{name}/history?from=&to=` returns what changed between two versions along the versions' parents, including anything undone on the way.
+- **Projects:** `GET/PUT /v2/projects/{name}` keeps an app's work around a table (pinned results, dashboards, analysis history) as one revision-checked document, so it follows the table to other devices and teammates; saves are announced on the activity log (`project.saved`).
 - **Lineage:** `GET /v2/catalog/lineage` lists what each table was made from and what is out of date (tables whose inputs moved on, directly or further up; models trained on an older version; notebook cells that read one), with the order to update them in. `POST /v2/catalog/datasets/{name}/refresh` makes a SQL-made table again from the latest versions of its inputs.
 - **Activity log and live updates:** `GET /v2/catalog/changes?after=<seq>&wait=<s>` returns everything after a point (new versions, head moves, finished analyses) and can wait for the next change.
 - **Safe with several engine instances:** the record is updated with compare-and-swap (Cloud Storage generation checks).
@@ -285,7 +286,7 @@ Full, interactive reference: `GET /docs` (Swagger) or `GET /openapi.json` on a r
 | Automation | `POST /v2/pipelines/run` · `POST`/`GET`/`PATCH`/`DELETE /v2/schedules` · `POST /v2/schedules/tick` |
 | Workspace | `GET /v2/tenant` · `DELETE /v2/tenant` (erase everything) |
 | Notebooks | `POST /v2/catalog/query` · `GET`/`POST /v2/notebooks` · `GET`/`PUT`/`DELETE /v2/notebooks/{id}` |
-| Catalog | `GET /v2/catalog` · `GET /v2/catalog/datasets/{name}` · `GET …/{name}/data` · `GET …/{name}/history` · `GET /v2/catalog/lineage` · `POST …/{name}/refresh` · `POST …/{name}/versions` · `POST …/{name}/head` · `GET /v2/catalog/changes` |
+| Catalog | `GET /v2/catalog` · `GET /v2/catalog/datasets/{name}` · `GET …/{name}/data` · `GET …/{name}/history` · `GET /v2/catalog/lineage` · `POST …/{name}/refresh` · `GET`/`PUT /v2/projects/{name}` · `POST …/{name}/versions` · `POST …/{name}/head` · `GET /v2/catalog/changes` |
 | Governance | `GET /v2/audit` |
 
 `{ref}` is a model ID, a name (latest version), `name@v3`, `name@staging` or `name@production`.

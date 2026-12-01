@@ -111,7 +111,8 @@ class Catalog:
         return {"name": name, "from": frm, "to": to, "common": common, "steps": steps, "undone": undone,
                 "complete": common is not None or not frm}
 
-    def lineage(self, models: list[dict[str, Any]] | None = None, notebooks: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    def lineage(self, models: list[dict[str, Any]] | None = None, notebooks: list[dict[str, Any]] | None = None,
+                dashboards: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         """What each table was made from, and what is out of date: a table whose inputs have newer
         versions (or are out of date themselves), models trained on an older version, and notebook
         cells that read one. `order` lists tables inputs-first, the order to update them in."""
@@ -174,7 +175,18 @@ class Catalog:
             nbs.append({"id": nb.get("id"), "name": nb.get("name"), "language": nb.get("language"),
                         "reads": sorted({k for c in nb.get("cells", []) for k in (c.get("reads") or {})}),
                         "outOfDateCells": len(stale_cells), "cells": [c.get("id") for c in stale_cells][:50]})
-        return {"seq": st["seq"], "order": order, "tables": tables, "models": mods, "notebooks": nbs,
+        # The studio's dashboards and pinned results, built on a version of their table.
+        dash = []
+        for proj in dashboards or []:
+            t = proj.get("table")
+            if t not in heads:
+                continue
+            items = [{"kind": "pin", **p} for p in proj.get("pins", [])] + [{"kind": "dashboard", **d} for d in proj.get("dashboards", [])]
+            old = [i for i in items if isinstance(i.get("tableVersion"), int) and (i["tableVersion"] != heads[t] or t in out_of_date)]
+            if items:
+                dash.append({"table": t, "now": heads[t], "items": len(items), "outOfDate": [
+                    {"kind": i["kind"], "id": i.get("id"), "title": i.get("title") or i.get("name"), "builtOn": i["tableVersion"]} for i in old][:50]})
+        return {"seq": st["seq"], "order": order, "tables": tables, "models": mods, "notebooks": nbs, "dashboards": dash,
                 "outOfDate": sorted(out_of_date)}
 
     def changes(self, after: int = 0, wait: float = 0.0, poll: float = 2.0) -> dict[str, Any]:
