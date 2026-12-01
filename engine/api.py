@@ -64,6 +64,7 @@ class EngineState:
         self.catalog = Catalog(self.storage)
         self.runs.on_finish = lambda run: self.catalog.note(
             "run.finished", runId=run["id"], capability=run["capability"], status=run["status"], source=run.get("source"),
+            actor=run.get("actor"), tags=run.get("tags") or None,
             datasetId=(run.get("dataset") or {}).get("id"), modelId=run.get("modelId"))
 
 
@@ -365,7 +366,7 @@ class RunBody(BaseModel):
 
 
 @router.post("/run/{name}")
-def run(name: str, body: RunBody) -> dict[str, Any]:
+def run(name: str, body: RunBody, request: Request) -> dict[str, Any]:
     cap = get(name)
     params = parse_params(cap, body.params)
     dataset = state.datasets.meta(body.dataset_id) if body.dataset_id else None
@@ -373,7 +374,10 @@ def run(name: str, body: RunBody) -> dict[str, Any]:
         raise EngineError(f"{cap.title} needs a dataset: send dataset_id.")
     key = cache_key(cap, dataset, params, body.seed)
     use_cache = body.use_cache and cap.cacheable
-    run_record = state.runs.start(cap.name, dataset, params.model_dump(), body.seed, body.experiment, body.tags)
+    # Runs from a notebook kernel arrive with a workspace key: the studio shows them as the notebook's.
+    source = "notebook" if request.scope.get("engine.workspace_key") else "api"
+    run_record = state.runs.start(cap.name, dataset, params.model_dump(), body.seed, body.experiment, body.tags,
+                                  source=source, actor=request.headers.get("x-engine-user"))
     if use_cache:
         hit = state.jobs.cached(key)
         if hit is not None:

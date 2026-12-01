@@ -68,3 +68,18 @@ def test_download_a_table_as_parquet_and_csv(client, keyed):
     r = client.get("/v2/catalog/datasets/items/data?format=csv", headers=wk("org-key-d"))
     assert r.text.splitlines()[0] == "a,b" and len(r.text.splitlines()) == 6
     assert client.get("/v2/catalog/datasets/items/data", headers=wk("org-key-e")).status_code == 404
+
+
+def test_runs_from_a_notebook_are_marked_as_the_notebooks(client, keyed):
+    ds = client.post("/v2/datasets", headers=master("org-runs"), json={"name": "r", "rows": [{"x": float(i)} for i in range(30)]}).json()["id"]
+    after = client.get("/v2/catalog/changes", headers=master("org-runs")).json()["seq"]
+    r = client.post("/v2/run/stats.normality", headers={**wk("org-runs"), "X-Engine-User": "notebook:k_1"},
+                    json={"dataset_id": ds, "params": {"column": "x"}, "mode": "sync", "tags": ["notebook:nb_1", "cell:c4"]})
+    assert r.status_code == 200, r.text
+    run = client.get(f"/v2/runs/{r.json()['runId']}", headers=master("org-runs")).json()
+    assert run["source"] == "notebook" and run["actor"] == "notebook:k_1"
+    ev = [e for e in client.get(f"/v2/catalog/changes?after={after}", headers=master("org-runs")).json()["events"] if e["kind"] == "run.finished"]
+    assert ev[-1]["source"] == "notebook" and ev[-1]["tags"] == ["notebook:nb_1", "cell:c4"]
+    # The same analysis from the studio (the engine token) stays an API run.
+    r2 = client.post("/v2/run/stats.normality", headers=master("org-runs"), json={"dataset_id": ds, "params": {"column": "x"}, "mode": "sync", "use_cache": False})
+    assert client.get(f"/v2/runs/{r2.json()['runId']}", headers=master("org-runs")).json()["source"] == "api"
