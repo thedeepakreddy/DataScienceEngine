@@ -205,6 +205,7 @@ and optionally `X-Engine-User` to name the caller in the audit log.
 | `ENGINE_REQUIRE_TENANT` | 0 | 1 = every `/v2` request must name its workspace in `X-Engine-Tenant` (the deploy script sets it). Each workspace's datasets, models, runs, jobs, schedules and audit log are stored apart. |
 | `ENGINE_TENANT_MAX_MB` | none | Storage quota per workspace (the deploy script sets 1024). |
 | `ENGINE_ANON_TTL_DAYS` | 30 | Workspaces named `anon-…` are erased after this many days without activity (0 = never). |
+| `ENGINE_WORKSPACE_KEY` | unset (off) | 32+ characters: the engine accepts `X-Workspace-Token` keys signed with it, each for one workspace, `/v2` only, and never for erasing a workspace or ticking schedules. |
 
 ## Running locally
 

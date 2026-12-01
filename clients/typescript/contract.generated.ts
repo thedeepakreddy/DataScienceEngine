@@ -2,7 +2,7 @@
 // change the engine, then run `python scripts/gen_contract.py`.
 /* eslint-disable */
 
-export const CONTRACT_HASH = "d76db89b16ad1829";
+export const CONTRACT_HASH = "8a26bcbdfdfa2465";
 
 export const ENGINE_VERSION = "2.0.0";
 
@@ -2221,6 +2221,16 @@ export const CAPABILITIES: Record<CapabilityName, CapabilityInfo> = {
 export const ENGINE_ROUTES = [
   "GET /v2/audit",
   "GET /v2/capabilities",
+  "GET /v2/catalog",
+  "GET /v2/catalog/changes",
+  "GET /v2/catalog/datasets/{name}",
+  "GET /v2/catalog/datasets/{name}/data",
+  "POST /v2/catalog/datasets/{name}/head",
+  "GET /v2/catalog/datasets/{name}/history",
+  "POST /v2/catalog/datasets/{name}/refresh",
+  "POST /v2/catalog/datasets/{name}/versions",
+  "GET /v2/catalog/lineage",
+  "POST /v2/catalog/query",
   "GET /v2/datasets",
   "POST /v2/datasets",
   "POST /v2/datasets/upload",
@@ -2244,7 +2254,15 @@ export const ENGINE_ROUTES = [
   "GET /v2/models/{ref}/download",
   "GET /v2/models/{ref}/monitoring",
   "POST /v2/models/{ref}/predict",
+  "GET /v2/notebooks",
+  "POST /v2/notebooks",
+  "DELETE /v2/notebooks/{nb_id}",
+  "GET /v2/notebooks/{nb_id}",
+  "PUT /v2/notebooks/{nb_id}",
   "POST /v2/pipelines/run",
+  "GET /v2/projects",
+  "GET /v2/projects/{name}",
+  "PUT /v2/projects/{name}",
   "POST /v2/run/{name}",
   "GET /v2/runs",
   "POST /v2/runs/compare",

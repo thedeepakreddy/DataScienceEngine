@@ -45,11 +45,12 @@ def _flatten(d: Any, prefix: str = "") -> dict[str, Any]:
 class Runs:
     def __init__(self, storage: Storage) -> None:
         self.storage = storage
+        self.on_finish = None  # set by the engine: tells the workspace catalog an analysis finished
 
     def start(self, capability: str, dataset: dict[str, Any] | None, params: dict[str, Any], seed: int,
-              experiment: str | None, tags: list[str], source: str = "api") -> dict[str, Any]:
+              experiment: str | None, tags: list[str], source: str = "api", actor: str | None = None) -> dict[str, Any]:
         run = {"id": "run_" + stamp() + uuid.uuid4().hex[:6], "capability": capability, "experiment": experiment,
-               "tags": tags, "source": source, "status": "running", "startedAt": now_iso(), "dataset": dataset and {
+               "tags": tags, "source": source, "actor": actor, "status": "running", "startedAt": now_iso(), "dataset": dataset and {
                    "id": dataset["id"], "name": dataset.get("name"), "fingerprint": dataset.get("fingerprint")},
                "params": params, "paramsFingerprint": fingerprint(params), "seed": seed}
         self.save(run)
@@ -71,6 +72,8 @@ class Runs:
                 run["durationSeconds"] = result["manifest"].get("durationSeconds")
             self.storage.put(f"runs/{run['id']}/result.json", json.dumps(result).encode())
         self.save(run)
+        if self.on_finish and run["status"] in ("done", "error"):
+            self.on_finish(run)
         return run
 
     def save(self, run: dict[str, Any]) -> None:

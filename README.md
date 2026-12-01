@@ -23,6 +23,7 @@ service or an AI agent.
 - [What it can do](#what-it-can-do)
 - [Quick start (5 minutes)](#quick-start-5-minutes)
 - [How it works](#how-it-works)
+- [Workspace catalog](#workspace-catalog-one-shared-record-of-a-project)
 - [Multi-tenant workspaces](#multi-tenant-workspaces)
 - [Using it from your own project](#using-it-from-your-own-project)
 - [The API](#the-api)
@@ -47,7 +48,7 @@ service or an AI agent.
 | **Reproducible** | Every result carries a manifest: engine and library versions, data fingerprint, parameters, seed and timings. Any run can be exported as a methods section or a Jupyter notebook that re-checks it. |
 | **Multi-tenant** | Every user or company gets a fully separate workspace (`X-Engine-Tenant`): datasets, models, runs, jobs, schedules and audit log are stored apart, with quotas, one-call erase and automatic expiry of anonymous workspaces. |
 | **Production ready** | Token auth, background jobs with progress and cancel, result cache, audit log, structured logs, schedules, typed errors, Docker image, one-command deploy to Google Cloud Run (free tier) or Hugging Face Spaces. |
-| **Tested** | 207 tests, including checks against published reference results (R, SciPy, statsmodels, lifelines). |
+| **Tested** | 222 tests, including checks against published reference results (R, SciPy, statsmodels, lifelines). |
 
 ---
 
@@ -183,6 +184,25 @@ your app ──HTTP──▶│ token check → audit log → /v2 router        
 
 ---
 
+## Workspace catalog: one shared record of a project
+
+Several screens (a web app, notebooks, agents) can work on the same data without overwriting each other:
+
+- **Named datasets with immutable versions:** `POST /v2/catalog/datasets/{name}/versions` adds a version (an engine dataset id, a label, where it came from, the operation and its code). Names work as SQL tables and Python or R variables.
+- **No silent overwrites:** each write states the version it was based on (`base`); if the head moved, it is refused with `409 version_conflict` unless `force` is set (and logged).
+- **Undo:** `POST /v2/catalog/datasets/{name}/head` moves the current version.
+- **How each version was made:** a version can record its operation, its code (`code`, `code_language`: SQL, Python or R) and the other tables it was made from (`inputs`, its lineage). `GET /v2/catalog/datasets/{name}/history?from=&to=` returns what changed between two versions along the versions' parents, including anything undone on the way.
+- **Projects:** `GET/PUT /v2/projects/{name}` keeps an app's work around a table (pinned results, dashboards, analysis history) as one revision-checked document, so it follows the table to other devices and teammates; saves are announced on the activity log (`project.saved`).
+- **Lineage:** `GET /v2/catalog/lineage` lists what each table was made from and what is out of date (tables whose inputs moved on, directly or further up; models trained on an older version; notebook cells that read one), with the order to update them in. `POST /v2/catalog/datasets/{name}/refresh` makes a SQL-made table again from the latest versions of its inputs.
+- **Activity log and live updates:** `GET /v2/catalog/changes?after=<seq>&wait=<s>` returns everything after a point (new versions, head moves, finished analyses) and can wait for the next change.
+- **Safe with several engine instances:** the record is updated with compare-and-swap (Cloud Storage generation checks).
+
+**Notebook SQL:** `POST /v2/catalog/query` runs one read-only DuckDB query where every named dataset is a table (at its current version, or pinned with `versions`), reports which versions it read, and with `save_as` saves the full result as a new version recorded as made in a notebook, with its SQL. Notebooks are stored per workspace in Jupyter format with revision checks: `GET/POST /v2/notebooks`, `GET/PUT/DELETE /v2/notebooks/{id}`; each says its language (`sql`, `python` or `r`, from its kernel).
+
+`GET /v2/catalog` lists every dataset and version; `GET /v2/catalog/datasets/{name}?version=N` gives one version's full record. Covered by `tests/test_v2_catalog.py`.
+
+---
+
 ## Multi-tenant workspaces
 
 One engine can safely serve many users or many companies. The caller (normally your
@@ -205,8 +225,14 @@ curl -H "X-Engine-Token: …" -H "X-Engine-Tenant: org-acme" http://localhost:80
 - Ids are 3–64 letters, digits, `-` or `_`. Use opaque ids (for example a keyed hash
   of the user or company), not email addresses.
 - From the engine's own Cloud Storage bucket, a workspace can only import files it uploaded itself.
+- **Workspace keys** let code you don't fully trust (a notebook kernel, a script) use one
+  workspace without the engine token. With `ENGINE_WORKSPACE_KEY` set (32+ characters), the
+  engine accepts `X-Workspace-Token: <key>`, an expiring key for one workspace signed with it
+  (`engine.tenancy.mint_workspace_token`). Such a key reaches that workspace's `/v2` routes
+  only: never another workspace, never erasing it, never ticking schedules.
+  `GET /v2/catalog/datasets/{name}/data?format=parquet|csv` gives a notebook a whole table.
 
-The isolation is covered by `tests/test_v2_tenancy.py`. Data Science Studio uses this:
+The isolation is covered by `tests/test_v2_tenancy.py` and `tests/test_v2_workspace_keys.py`. Data Science Studio uses this:
 its server derives each visitor's workspace from a signed session or a single sign-on login.
 
 ---
@@ -259,6 +285,8 @@ Full, interactive reference: `GET /docs` (Swagger) or `GET /openapi.json` on a r
 | Runs and experiments | `GET /v2/runs` · `GET /v2/runs/{id}` · `POST /v2/runs/compare` · `GET /v2/experiments` · `GET /v2/runs/{id}/methods` · `GET /v2/runs/{id}/notebook` |
 | Automation | `POST /v2/pipelines/run` · `POST`/`GET`/`PATCH`/`DELETE /v2/schedules` · `POST /v2/schedules/tick` |
 | Workspace | `GET /v2/tenant` · `DELETE /v2/tenant` (erase everything) |
+| Notebooks | `POST /v2/catalog/query` · `GET`/`POST /v2/notebooks` · `GET`/`PUT`/`DELETE /v2/notebooks/{id}` |
+| Catalog | `GET /v2/catalog` · `GET /v2/catalog/datasets/{name}` · `GET …/{name}/data` · `GET …/{name}/history` · `GET /v2/catalog/lineage` · `POST …/{name}/refresh` · `GET`/`PUT /v2/projects/{name}` · `POST …/{name}/versions` · `POST …/{name}/head` · `GET /v2/catalog/changes` |
 | Governance | `GET /v2/audit` |
 
 `{ref}` is a model ID, a name (latest version), `name@v3`, `name@staging` or `name@production`.
@@ -274,7 +302,7 @@ The original v1 endpoints (`/train`, `/predict`, `/eda`, `/forecast`, `/hypothes
 
 ## Trust: how results are checked
 
-The test suite (`tests/`, 207 tests) checks results three ways:
+The test suite (`tests/`, 222 tests) checks results three ways:
 
 - **Planted effects:** the test hides a known signal in synthetic data, and the engine must
   find it (a real treatment effect, a real change point, a real cluster).
@@ -315,6 +343,7 @@ All settings are environment variables. None are required for local use.
 | `ENGINE_REQUIRE_TENANT` | 0 | 1 = every `/v2` request must name its workspace (`X-Engine-Tenant`). |
 | `ENGINE_TENANT_MAX_MB` | none | Storage quota per workspace. |
 | `ENGINE_ANON_TTL_DAYS` | 30 | Idle `anon-…` workspaces are erased after this many days (0 = never). |
+| `ENGINE_WORKSPACE_KEY` | unset (off) | 32+ characters: signs the one-workspace keys accepted in `X-Workspace-Token`. |
 
 The full list is in [docs/DEPLOY_ENGINE.md](docs/DEPLOY_ENGINE.md#engine-settings).
 
