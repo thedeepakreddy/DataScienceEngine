@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import threading
+import time
 import traceback
 import uuid
 from collections.abc import Callable
@@ -23,6 +24,9 @@ from .core import Cancelled, EngineError, now_iso
 from .storage import Storage
 
 log = logging.getLogger("engine.jobs")
+
+
+LIVE_MAX = 2000   # live events kept per job
 
 
 class Jobs:
@@ -62,7 +66,17 @@ class Jobs:
             self._cancel[job_id] = cancel
         self._save(job)
 
-        def progress(share: float, message: str) -> None:
+        def progress(share: float, message: str, live: dict[str, Any] | None = None) -> None:
+            if live is not None:
+                # Live events: kept in order with the job, read by the studio as it polls; saved at most twice a second.
+                events = job.setdefault("live", [])
+                if len(events) < LIVE_MAX:
+                    events.append(live)
+                now = time.monotonic()
+                if now - job.get("_liveSaved", 0.0) > 0.5:
+                    job["_liveSaved"] = now
+                    self._save(self.public(job))
+                return
             job["progress"], job["message"] = round(share, 4), message
             if share in (0.0, 1.0) or int(share * 20) != int(job.get("_lastSaved", -1)):
                 job["_lastSaved"] = int(share * 20)

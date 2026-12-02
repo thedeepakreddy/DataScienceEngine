@@ -87,8 +87,17 @@ class Context:
     # ---- running ----
     def progress(self, share: float, message: str = "") -> None:
         self.check()
+        self._share, self._message = max(0.0, min(1.0, share)), message
         if self._progress:
-            self._progress(max(0.0, min(1.0, share)), message)
+            self._progress(self._share, message)
+
+    def live(self, event: dict[str, Any]) -> None:
+        """A real intermediate result for the studio to show while the job runs (e.g. a fold's score)."""
+        if self._progress:
+            try:
+                self._progress(getattr(self, "_share", 0.0), getattr(self, "_message", ""), live=event)  # type: ignore[call-arg]
+            except TypeError:
+                pass   # a runner without live events (e.g. a pipeline step)
 
     def check(self) -> None:
         if self._cancelled and self._cancelled():

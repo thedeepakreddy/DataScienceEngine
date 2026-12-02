@@ -37,6 +37,7 @@ from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor, export_t
 from .. import ml_core as mc
 from ..core import EngineError, fingerprint
 from ..registry import capability
+from . import ml_live
 from ._util import NUMERIC, need
 
 optuna.logging.set_verbosity(optuna.logging.WARNING)
@@ -173,6 +174,8 @@ def automl(ctx, p: AutoMLParams):  # noqa: C901 - the AutoML flow is one sequenc
         scoring = "roc_auc_ovr"
     n_test_fold = len(Xtr) // p.cv_folds
 
+    scorer = get_scorer(scoring)
+
     def cv_scores(est) -> np.ndarray:
         return cross_val_score(est, Xtr, ytr, cv=cv, scoring=scoring, groups=gtr, error_score="raise")
 
@@ -193,10 +196,29 @@ def automl(ctx, p: AutoMLParams):  # noqa: C901 - the AutoML flow is one sequenc
             def objective(trial, fam=fam):
                 ctx.check()
                 params = {} if trial.number == 0 else mc.suggest(trial, fam, task)
-                s_ = cross_val_score(mc.pipeline(roles, fam, task, params, ctx.seed, balanced, p.interactions, p.text_encoder), Xa, ya, cv=cv_a,
-                                     scoring=scoring, groups=ga, error_score="raise")
+                pipe = mc.pipeline(roles, fam, task, params, ctx.seed, balanced, p.interactions, p.text_encoder)
+                live = not label   # the main search, not the outer folds of nested CV
+                if trial.number == 0 and live:
+                    # The first try of each family, fold by fold, so the studio's race moves as each fold finishes.
+                    folds = []
+                    n_splits = cv_a.get_n_splits(Xa, ya, ga)
+                    for k, (a, b) in enumerate(cv_a.split(Xa, ya, ga)):
+                        ctx.check()
+                        est = clone(pipe).fit(Xa.iloc[a], ya.iloc[a])
+                        folds.append(float(scorer(est, Xa.iloc[b], ya.iloc[b])))
+                        ctx.live({"type": "fold", "family": fam, "label": mc.LABELS[fam], "fold": k, "folds": n_splits, "score": folds[-1]})
+                    s_ = np.array(folds)
+                else:
+                    s_ = cross_val_score(pipe, Xa, ya, cv=cv_a, scoring=scoring, groups=ga, error_score="raise")
                 trial.set_user_attr("scores", s_.tolist())
                 trial.set_user_attr("params", params)
+                if live and trial.number > 0:
+                    try:
+                        better = float(s_.mean()) > trial.study.best_value
+                    except ValueError:
+                        better = True
+                    if better:
+                        ctx.live({"type": "trial", "family": fam, "label": mc.LABELS[fam], "trial": trial.number, "scores": s_.tolist()})
                 return float(s_.mean())
 
             t0 = time.monotonic()
@@ -253,6 +275,7 @@ def automl(ctx, p: AutoMLParams):  # noqa: C901 - the AutoML flow is one sequenc
                  if task == "classification" else StackingRegressor(est, final_estimator=RidgeCV(), cv=3))
         try:
             s = cv_scores(stack)
+            ctx.live({"type": "trial", "family": "stacked", "label": mc.LABELS["stacked"], "trial": 0, "scores": s.tolist()})
             ranked.append({"family": "stacked", "label": f"Stacked ensemble ({', '.join(b['label'] for b in top)})", "cvMean": float(s.mean()),
                            "cvSd": float(s.std(ddof=1)), "cvCi": mc.ci_from_folds(s, len(Xtr) - n_test_fold, n_test_fold), "foldScores": s.tolist(),
                            "params": {"members": [b["family"] for b in top]}, "trials": 1, "estimator": stack})
@@ -366,6 +389,18 @@ def automl(ctx, p: AutoMLParams):  # noqa: C901 - the AutoML flow is one sequenc
     pi = permutation_importance(model, Xte.iloc[:imp_n], yte.iloc[:imp_n], n_repeats=5, random_state=ctx.seed, scoring=scoring)
     out["importance"] = sorted([{"feature": f, "importance": float(m), "ci": [float(m - 1.96 * s / np.sqrt(5)), float(m + 1.96 * s / np.sqrt(5))]}
                                 for f, m, s in zip(used, pi.importances_mean, pi.importances_std)], key=lambda r: -r["importance"])
+    # ---- live views of the champion (learning curve, a readable tree, the map) ----
+    ctx.progress(0.85, "Drawing how the model learned")
+    numeric = [c for c in roles.get("numeric", []) if c in used]
+    categorical = [c for c in (roles.get("low_card", []) + roles.get("high_card", [])) if c in used]
+    out["live"] = {
+        "curve": ml_live.learning_curve(model, champ["family"], task, Xtr, ytr, Xte, yte, classes),
+        "tree": ml_live.surrogate_tree(model, task, Xtr, ytr, positive, numeric, categorical, ctx.seed),
+        "map": ml_live.probability_map(model, task, Xtr, Xte, yte, positive, classes, out["importance"], numeric),
+    }
+    for kind, value in out["live"].items():
+        if value:
+            ctx.live({"type": kind, **value})
     # ---- conformal ----
     ctx.progress(0.88, "Conformal calibration")
     conformal = None
