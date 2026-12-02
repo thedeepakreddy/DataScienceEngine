@@ -134,3 +134,35 @@ def test_numeric_ids_left_out_and_date_rules_readable(client):
     rules = e["surrogate"]["rules"]
     assert "signup is before 2022-0" in rules or "signup is on or after 2022-0" in rules
     assert "00:00:00" not in rules and "(date)" not in rules
+
+
+def test_automl_live_events_and_views(client, churn):
+    """While AutoML runs, the job carries real intermediate results; the result keeps the champion's live views."""
+    import time
+    body = run(client, "ml.automl", churn, mode="job", target="churn", models=["linear", "random_forest"], time_budget_s=15,
+               max_trials_per_model=2, cv_folds=3, name="churn-live")
+    job_id = body["job"]["id"]
+    for _ in range(600):
+        job = client.get(f"/v2/jobs/{job_id}").json()
+        if job["status"] in ("done", "failed"):
+            break
+        time.sleep(0.2)
+    assert job["status"] == "done", job
+    folds = [e for e in job["live"] if e["type"] == "fold"]
+    # Every family's first try, fold by fold, with a real score each.
+    assert {e["family"] for e in folds} == {"linear", "random_forest"}
+    assert all(e["folds"] == 3 and 0 <= e["score"] <= 1 for e in folds) and len(folds) == 6
+    result = client.get(f"/v2/jobs/{job_id}/result").json()
+    board = {b["family"]: b for b in result["leaderboard"] if "cvMean" in b}
+    rf_first = [e["score"] for e in folds if e["family"] == "random_forest"]
+    assert board["random_forest"]["cvMean"] >= np.mean(rf_first) - 1e-9   # tuning keeps the best try
+    live = result["live"]
+    tree = live["tree"]
+    assert 0.5 < tree["agreement"] <= 1 and tree["tree"]["n"] == result["rows"]["train"]
+    assert tree["tree"]["left"]["n"] + tree["tree"]["right"]["n"] == tree["tree"]["n"]
+    if result["champion"]["family"] == "random_forest":
+        curve = live["curve"]
+        assert curve["unit"] == "Trees" and len(curve["steps"]) == len(curve["train"]) == len(curve["valid"]) >= 3
+    m = live["map"]
+    assert m is not None and m["x"]["name"] in ("tenure", "charges") and len(m["grid"]) == 36 and len(m["grid"][0]) == 54
+    assert all(0 <= v <= 1 for row in m["grid"] for v in row) and m["points"]
