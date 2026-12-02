@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hmac
 import importlib
+import json
 import logging
 import os
 import pkgutil
@@ -443,6 +444,77 @@ def erase_tenant() -> dict[str, Any]:
     engine.base.delete(f"schedule-index/{tenant}")
     log.info("erased workspace %s (%d files)", tenant, removed)
     return {"erased": tenant, "files": removed}
+
+
+# ---- the person's profile: an age check and an optional phone number ----
+MIN_AGE = 13
+PROFILE_KEY = "profile/profile.json"
+
+
+class ProfileBody(BaseModel):
+    birth_date: str | None = Field(None, pattern=r"^\d{4}-\d{2}-\d{2}$", description="YYYY-MM-DD. Used only to check the age; only the year is kept.")
+    phone: str | None = Field(None, max_length=40, description="Optional phone number, with the country code.")
+    skipped: bool = Field(False, description="The person chose 'Not now': nothing is asked again until they open it.")
+
+
+def _age(born: Any, today: Any) -> int:
+    return today.year - born.year - ((today.month, today.day) < (born.month, born.day))
+
+
+def _phone(raw: str | None) -> str | None:
+    if raw is None or not raw.strip():
+        return None
+    digits = re.sub(r"[\s().-]", "", raw.strip())
+    if not re.fullmatch(r"\+?\d{7,15}", digits):
+        raise EngineError("That doesn't look like a phone number. Use digits, with the country code (for example +44 20 7946 0958).", 400, "bad_phone")
+    return "+" + digits[2:] if digits.startswith("00") else digits
+
+
+def _read_profile() -> dict[str, Any]:
+    st = state
+    if not st.storage.exists(PROFILE_KEY):
+        return {}
+    try:
+        return json.loads(st.storage.get(PROFILE_KEY))
+    except ValueError:
+        return {}
+
+
+@router.get("/tenant/profile")
+def get_profile() -> dict[str, Any]:
+    """What this workspace's person told the studio: whether they are old enough, their birth year, an optional phone
+    number, and whether they've answered (or skipped) the question. The full date of birth is never kept."""
+    p = _read_profile()
+    return {"ageConfirmed": p.get("ageConfirmed"), "birthYear": p.get("birthYear"), "phone": p.get("phone"),
+            "answeredAt": p.get("answeredAt"), "skipped": bool(p.get("skipped")), "minAge": MIN_AGE}
+
+
+@router.put("/tenant/profile")
+def save_profile(body: ProfileBody) -> dict[str, Any]:
+    """Saves the answers. A date of birth is checked against the minimum age, then only its year is kept."""
+    import datetime as _dt
+    if not current_tenant():
+        raise EngineError("Name the workspace with X-Engine-Tenant.", 400, "tenant_required")
+    p = _read_profile()
+    now = time.time()
+    if body.skipped and body.birth_date is None and body.phone is None:
+        p.update({"skipped": True, "answeredAt": p.get("answeredAt") or now})
+    else:
+        if body.birth_date is not None:
+            try:
+                born = _dt.date.fromisoformat(body.birth_date)
+            except ValueError as err:
+                raise EngineError("That date doesn't exist. Check the day, month and year.", 400, "bad_date") from err
+            today = _dt.date.today()
+            age = _age(born, today)
+            if born > today or age > 120:
+                raise EngineError("That date of birth doesn't look right. Check the year.", 400, "bad_date")
+            p.update({"ageConfirmed": age >= MIN_AGE, "birthYear": born.year})
+        if body.phone is not None:
+            p["phone"] = _phone(body.phone)
+        p.update({"skipped": False, "answeredAt": now})
+    state.storage.put(PROFILE_KEY, json.dumps(p).encode())
+    return get_profile()
 
 
 # ---- the workspace catalog: one record shared by the studio, notebooks and agents ----
