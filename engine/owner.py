@@ -9,7 +9,7 @@ studio's proxy never forwards browser requests here.
 Storage: under `_owner/` on the engine's root storage, outside every workspace.
 - events/<day>/<time>-<id>.jsonl   append-only batches (sessions, usage, errors, limits, owner actions)
 - users.json                       one entry per account or anonymous workspace (updated with each batch)
-- state.json                       suspensions, notes, issue status, dismissed flags, announcement
+- state.json                       suspensions, notes, issue status, dismissed flags, announcement, AI settings
 - rollup/<day>.json                a finished day's totals, computed once
 
 Numbers here are counts of recorded events; nothing is estimated or written by AI.
@@ -39,10 +39,14 @@ from .tenancy import PrefixedStorage
 log = logging.getLogger("engine.owner")
 ROOT = "_owner"
 MAX_BATCH = 2000
-KINDS = {"seen", "use", "error", "limit", "owner"}
+KINDS = {"seen", "use", "error", "limit", "owner", "ai"}   # "ai": one AI call, with its tokens and cost
 DISPOSABLE = {"mailinator.com", "guerrillamail.com", "10minutemail.com", "tempmail.com", "temp-mail.org", "yopmail.com", "trashmail.com",
               "sharklasers.com", "getnada.com", "dispostable.com", "maildrop.cc", "throwawaymail.com", "fakeinbox.com", "mintemail.com"}
 # What raises a flag (shown on the Abuse page as "Rules").
+# The AI routes the studio can use, and what the owner may set for them (see ai_settings()).
+AI_ROUTES = ("claude", "arc", "gemini")
+AI_DEFAULTS = {"routes": ["claude", "arc", "gemini"], "model": "claude-haiku-5-5", "effort": "low",
+               "dailyUsd": None, "userDailyUsd": None, "users": {}}
 RULES = {
     "heavy_runs_24h": 500, "heavy_ai_24h": 2000, "shared_device_accounts_7d": 3,
     "network_workspaces_24h": 10, "rate_limited_1h": 100,
@@ -95,6 +99,7 @@ class OwnerStore:
         for k in ("suspended", "notes", "issues", "dismissed"):
             doc.setdefault(k, {})
         doc.setdefault("announcement", {"text": "", "on": False})
+        doc["ai"] = ai_settings(doc.get("ai"))
         return doc
 
     def users(self) -> dict:
@@ -296,7 +301,10 @@ class OwnerStore:
         if not u:
             raise EngineError("No such user.", 404, "not_found")
         now = time.time() * 1000
-        evs = [e for e in self.events(now - 30 * 86_400_000) if e.get("acct") == acct]
+        mine = [e for e in self.events(now - 30 * 86_400_000) if e.get("acct") == acct]
+        evs = [e for e in mine if e["kind"] != "ai"]
+        today = _day(now)
+        ai_today = [e for e in mine if e["kind"] == "ai" and _day(e["t"]) == today]
         st = self.state()
         counts = Counter(("ai" if e.get("what") == "ai" else "runs") if e["kind"] == "use" else e["kind"] for e in evs)
         others = defaultdict(set)
@@ -312,6 +320,8 @@ class OwnerStore:
             "sharedDeviceWith": shared[:20],
             "activity": [{k: e.get(k) for k in ("t", "kind", "what", "ok", "ms", "service", "message", "city", "country")} for e in evs[-60:]][::-1],
             "suspended": st["suspended"].get(acct), "note": st["notes"].get(acct, ""),
+            "aiToday": {"usd": sum(float(e.get("usd") or 0) for e in ai_today), "calls": len(ai_today),
+                        "limit": st["ai"]["users"].get(acct), "defaultLimit": st["ai"]["userDailyUsd"]},
             "flags": [f for f in self.flags()["flags"] if acct in f.get("accts", [])],
         }
 
@@ -417,6 +427,51 @@ class OwnerStore:
         return {"flags": flags, "rules": RULES,
                 "heaviest": [{"acct": a, "who": name(a), "ai": ai[a], "runs": runs[a]} for a, _ in (ai + runs).most_common(10)]}
 
+    def ai(self, days: int = 14) -> dict:
+        """What AI cost: today (UTC) in total and per person, by route and by feature, and per day.
+        Every figure adds up the usage Claude reported for each call; ARC and Gemini calls count as calls."""
+        now = time.time() * 1000
+        today = _day(now)
+        users = self.users()
+        name = lambda a: users.get(a, {}).get("name") or users.get(a, {}).get("email") or a  # noqa: E731
+        series: dict[str, dict] = {}
+        for i in range(days):
+            d = _day(now - (days - 1 - i) * 86_400_000)
+            series[d] = {"day": d, "usd": 0.0, "calls": 0}
+        tot = {"usd": 0.0, "calls": 0, "failed": 0, "in": 0, "out": 0, "cacheRead": 0, "cacheWrite": 0}
+        per_user: dict[str, dict] = defaultdict(lambda: {"usd": 0.0, "calls": 0})
+        by_route: dict[str, dict] = defaultdict(lambda: {"usd": 0.0, "calls": 0})
+        by_feature: dict[str, dict] = defaultdict(lambda: {"usd": 0.0, "calls": 0})
+        for e in self.events(now - days * 86_400_000):
+            if e["kind"] != "ai":
+                continue
+            usd = float(e.get("usd") or 0)
+            d = _day(e["t"])
+            if d in series:
+                series[d]["usd"] += usd
+                series[d]["calls"] += 1
+            if d != today:
+                continue
+            tot["calls"] += 1
+            tot["failed"] += 0 if e.get("ok", True) else 1
+            tot["usd"] += usd
+            for k, f in (("in", "tin"), ("out", "tout"), ("cacheRead", "tcr"), ("cacheWrite", "tcw")):
+                tot[k] += int(e.get(f) or 0)
+            for bucket, key in ((per_user, e.get("acct") or "unknown"), (by_route, e.get("route") or "unknown"), (by_feature, e.get("feature") or "other")):
+                bucket[key]["usd"] += usd
+                bucket[key]["calls"] += 1
+        prompt = tot["in"] + tot["cacheRead"] + tot["cacheWrite"]
+        rows = lambda b: sorted(({"key": k, **v} for k, v in b.items()), key=lambda r: (-r["usd"], -r["calls"]))  # noqa: E731
+        return {
+            "day": today,
+            "today": {**tot, "cacheShare": (tot["cacheRead"] / prompt) if prompt else 0.0},
+            "users": [{"acct": r["key"], "who": name(r["key"]), "usd": r["usd"], "calls": r["calls"]} for r in rows(per_user)[:100]],
+            "spentByUser": {k: v["usd"] for k, v in per_user.items()},
+            "routes": rows(by_route), "features": rows(by_feature),
+            "series": list(series.values()),
+            "settings": self.state()["ai"],
+        }
+
     # -------------------------------------------------------------- owner actions
     def act(self, actor: str, action: str, target: str, **fields: Any) -> dict:
         now = time.time() * 1000
@@ -436,14 +491,56 @@ class OwnerStore:
                 doc["dismissed"][target] = now
             elif action == "announce":
                 doc["announcement"] = {"text": (fields.get("text") or "")[:500], "on": bool(fields.get("on")), "at": now}
+            elif action == "ai":
+                old, new = ai_settings(doc.get("ai")), dict(fields.get("settings") or {})
+                # Per-person limits are merged one by one; a person set to null loses their own limit.
+                if isinstance(new.get("users"), dict):
+                    new["users"] = {k: v for k, v in {**old["users"], **new["users"]}.items() if v is not None}
+                doc["ai"] = {**ai_settings({**old, **new}), "at": now, "by": actor}
             else:
                 raise EngineError("Unknown owner action.", 400, "bad_action")
 
         doc = self.update("state.json", change)
         if action != "note":
             self.add([{"kind": "owner", "t": now, "actor": actor, "action": action, "target": target,
-                       "reason": fields.get("reason"), "status": fields.get("status"), "scope": fields.get("scope")}])
+                       "reason": fields.get("reason") or (_ai_change(fields.get("settings")) if action == "ai" else None),
+                       "status": fields.get("status"), "scope": fields.get("scope")}])
         return doc
+
+
+def _money(v: Any) -> float | None:
+    """A daily limit in dollars: a number from 0 to 10,000, or None for no limit."""
+    if v is None or v == "":
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return round(min(max(f, 0.0), 10_000.0), 4) if f == f else None
+
+
+def ai_settings(raw: Any) -> dict:
+    """The owner's AI settings, cleaned: route order, Claude model and thinking, daily limits."""
+    raw = raw if isinstance(raw, dict) else {}
+    routes = [r for r in raw.get("routes", AI_DEFAULTS["routes"]) if r in AI_ROUTES] if isinstance(raw.get("routes", []), list) else []
+    routes = list(dict.fromkeys(routes))
+    model = str(raw.get("model") or AI_DEFAULTS["model"])[:60]
+    effort = raw.get("effort") if raw.get("effort") in ("low", "medium", "high") else AI_DEFAULTS["effort"]
+    users = raw.get("users") if isinstance(raw.get("users"), dict) else {}
+    out = {"routes": routes, "model": model if re.fullmatch(r"[a-z0-9.-]+", model) else AI_DEFAULTS["model"], "effort": effort,
+           "dailyUsd": _money(raw.get("dailyUsd")), "userDailyUsd": _money(raw.get("userDailyUsd")),
+           "users": {str(k)[:200]: _money(v) for k, v in list(users.items())[:2000] if _money(v) is not None}}
+    for k in ("at", "by"):
+        if raw.get(k) is not None:
+            out[k] = raw[k]
+    return out
+
+
+def _ai_change(settings: Any) -> str:
+    """The owner log's one line for an AI settings change."""
+    if not isinstance(settings, dict):
+        return "AI settings"
+    return "; ".join(f"{k} = {json.dumps(v)[:80]}" for k, v in settings.items())[:300]
 
 
 # ------------------------------------------------------------------ errors the engine itself hits
@@ -516,6 +613,7 @@ class ActionIn(BaseModel):
     status: str | None = None
     text: str | None = None
     on: bool | None = None
+    settings: dict | None = None
 
 
 @router.post("/events")
@@ -565,7 +663,14 @@ def get_state(request: Request) -> dict:
     """Suspensions and the announcement (the studio caches this to enforce suspensions)."""
     _check(request)
     st = _s().state()
-    return {"suspended": st["suspended"], "announcement": st["announcement"]}
+    return {"suspended": st["suspended"], "announcement": st["announcement"], "ai": st["ai"]}
+
+
+@router.get("/ai")
+def get_ai(request: Request, days: int = 14) -> dict:
+    """AI spending: today's total and per person (the studio enforces the daily limits from this), by route, feature and day."""
+    _check(request)
+    return _s().ai(max(1, min(days, 90)))
 
 
 @router.get("/audit")
@@ -579,8 +684,9 @@ def get_audit(request: Request, limit: int = 100) -> dict:
 @router.post("/actions")
 def post_action(body: ActionIn, request: Request) -> dict:
     actor = _check(request)
-    doc = _s().act(actor, body.action, body.target, reason=body.reason, scope=body.scope, status=body.status, text=body.text, on=body.on)
-    return {"ok": True, "suspended": doc.get("suspended", {}), "announcement": doc.get("announcement")}
+    doc = _s().act(actor, body.action, body.target, reason=body.reason, scope=body.scope, status=body.status, text=body.text, on=body.on,
+                   settings=body.settings)
+    return {"ok": True, "suspended": doc.get("suspended", {}), "announcement": doc.get("announcement"), "ai": ai_settings(doc.get("ai"))}
 
 
 def iter_jsonl(lines: Iterable[str]) -> list[dict]:  # small helper for tests
