@@ -557,9 +557,10 @@ class UploadUrlBody(BaseModel):
 
 
 @router.post("/datasets/upload-url")
-def upload_url(body: UploadUrlBody) -> dict[str, Any]:
+def upload_url(body: UploadUrlBody, request: Request) -> dict[str, Any]:
     """A signed URL the browser can PUT a large file to (Cloud Run caps request bodies at 32 MB);
-    afterwards, import it with connect.gcs and the returned gcsUri."""
+    afterwards, import it with connect.gcs and the returned gcsUri. With X-Engine-Max-Bytes (the
+    studio sends the person's plan limit), Cloud Storage itself refuses a bigger file."""
     from datetime import timedelta
 
     st = _state()
@@ -572,9 +573,15 @@ def upload_url(body: UploadUrlBody) -> dict[str, Any]:
     creds.refresh(AuthRequest())
     key = f"uploads/{stamp()}_{uuid.uuid4().hex[:8]}/{body.filename}"
     blob = st.storage.bucket.blob(st.storage._k(key))
+    headers = {"Content-Type": body.content_type}
+    signed: dict[str, str] = {}
+    max_bytes = request.headers.get("x-engine-max-bytes", "")
+    if max_bytes.isdigit():
+        signed["x-goog-content-length-range"] = f"0,{int(max_bytes)}"
     url = blob.generate_signed_url(version="v4", expiration=timedelta(minutes=30), method="PUT", content_type=body.content_type,
+                                   headers=signed or None,
                                    service_account_email=getattr(creds, "service_account_email", None), access_token=creds.token)
-    return {"url": url, "method": "PUT", "headers": {"Content-Type": body.content_type},
+    return {"url": url, "method": "PUT", "headers": {**headers, **signed},
             "gcsUri": f"gs://{st.storage.bucket.name}/{st.storage._k(key)}", "expiresInSeconds": 1800}
 
 
