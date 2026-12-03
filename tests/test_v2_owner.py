@@ -112,3 +112,59 @@ def test_profile_picture_is_kept(client, owner):
     client.post("/v2/owner/events", json={"events": [{"kind": "seen", "t": now_ms(), "acct": "email:pic@example.com", "avatar": "panda"}]}, headers=owner)
     assert client.get("/v2/owner/users", params={"q": "pic@"}, headers=owner).json()["users"][0]["avatar"] == "panda"
     assert client.get("/v2/owner/users/email:pic@example.com", headers=owner).json()["avatar"] == "panda"
+
+
+def test_ai_settings_are_cleaned_merged_and_logged(client, owner):
+    st = client.get("/v2/owner/state", headers=owner).json()["ai"]
+    assert st["routes"] == ["claude", "arc", "gemini"] and st["model"] == "claude-haiku-5-5" and st["dailyUsd"] is None
+    r = client.post("/v2/owner/actions", json={"action": "ai", "target": "ai", "settings": {
+        "routes": ["arc", "claude", "nope", "arc"], "dailyUsd": "0.5", "userDailyUsd": 0.05, "effort": "huge",
+        "users": {"email:ana@example.com": 0.2, "anon-x": 1}}}, headers=owner)
+    ai = r.json()["ai"]
+    assert ai["routes"] == ["arc", "claude"] and ai["dailyUsd"] == 0.5 and ai["userDailyUsd"] == 0.05 and ai["effort"] == "low"
+    assert ai["users"] == {"email:ana@example.com": 0.2, "anon-x": 1.0}
+    # One person's limit changes without the others'; null removes it.
+    ai = client.post("/v2/owner/actions", json={"action": "ai", "target": "ai", "settings": {"users": {"anon-x": None, "anon-y": -3}}},
+                     headers=owner).json()["ai"]
+    assert ai["users"] == {"email:ana@example.com": 0.2, "anon-y": 0.0} and ai["routes"] == ["arc", "claude"]
+    assert client.get("/v2/owner/state", headers=owner).json()["ai"]["by"] == "deepak@example.com"
+    assert client.get("/v2/owner/audit", headers=owner).json()["audit"][0]["action"] == "ai"
+
+
+def test_ai_spending_adds_up_reported_costs(client, owner):
+    t = now_ms()
+    calls = [
+        {"kind": "ai", "t": t, "acct": "email:ana@example.com", "route": "claude", "feature": "plan", "usd": 0.0004, "tin": 900, "tout": 400, "tcr": 6000, "tcw": 0, "ok": True},
+        {"kind": "ai", "t": t, "acct": "email:ana@example.com", "route": "claude", "feature": "code", "usd": 0.0003, "tin": 1500, "tout": 300, "tcr": 0, "tcw": 0, "ok": True},
+        {"kind": "ai", "t": t, "acct": "anon-z", "route": "gemini", "feature": "plan", "usd": 0, "ok": False},
+    ]
+    client.post("/v2/owner/events", json={"events": calls}, headers=owner)
+    ai = client.get("/v2/owner/ai", headers=owner).json()
+    assert ai["today"]["calls"] >= 3 and ai["today"]["failed"] >= 1
+    assert abs(ai["spentByUser"]["email:ana@example.com"] - 0.0007) < 1e-9
+    assert ai["today"]["cacheRead"] >= 6000 and 0 < ai["today"]["cacheShare"] < 1
+    assert {r["key"] for r in ai["routes"]} >= {"claude", "gemini"} and any(f["key"] == "code" for f in ai["features"])
+    assert len(ai["series"]) == 14 and ai["series"][-1]["calls"] >= 3
+    detail = client.get("/v2/owner/users/email:ana@example.com", headers=owner).json()
+    assert detail["aiToday"]["calls"] == 2 and abs(detail["aiToday"]["usd"] - 0.0007) < 1e-9
+    assert all(a["kind"] != "ai" for a in detail["activity"])          # calls are counted here, not listed as activity
+
+
+def test_plan_reservations_are_kept_one_per_person(client, owner):
+    client.post("/v2/owner/events", headers=owner, json={"events": [{"kind": "seen", "t": now_ms(), "acct": "email:ana@example.com", "name": "Ana", "country": "IN"}]})
+    post = lambda body: client.post("/v2/owner/reservations", headers=owner, json=body)  # noqa: E731
+    assert post({"acct": "email:ana@example.com", "plan": "pro"}).json()["reservation"]["plan"] == "pro"
+    assert post({"acct": "email:bo@example.com", "plan": "team", "name": "Bo", "email": "bo@example.com"}).status_code == 200
+    assert post({"acct": "email:cy@example.com", "plan": "gold"}).status_code == 400          # only real plans
+    assert client.post("/v2/owner/reservations", headers={"X-Engine-Token": owner["X-Engine-Token"]}, json={"acct": "x", "plan": "pro"}).status_code == 403
+    first = client.get("/v2/owner/reservations?acct=email:ana@example.com", headers=owner).json()["mine"]["first"]
+    post({"acct": "email:ana@example.com", "plan": "team"})                                     # changing plan keeps one row
+    r = client.get("/v2/owner/reservations?acct=email:ana@example.com", headers=owner).json()
+    assert r["total"] == 2 and r["plans"] == {"pro": 0, "team": 2} and r["monthlyUsd"] == 98
+    assert r["mine"]["plan"] == "team" and r["mine"]["first"] == first
+    ana = next(x for x in r["rows"] if x["acct"] == "email:ana@example.com")
+    assert ana["name"] == "Ana" and ana["country"] == "IN"                                       # from what the studio saw
+    assert sum(d["reserved"] for d in r["series"]) == 2
+    post({"acct": "email:bo@example.com", "plan": None})                                         # cancelled
+    r = client.get("/v2/owner/reservations", headers=owner).json()
+    assert r["total"] == 1 and r["mine"] is None and r["prices"] == {"pro": 19, "team": 49}

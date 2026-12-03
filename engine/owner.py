@@ -9,7 +9,7 @@ studio's proxy never forwards browser requests here.
 Storage: under `_owner/` on the engine's root storage, outside every workspace.
 - events/<day>/<time>-<id>.jsonl   append-only batches (sessions, usage, errors, limits, owner actions)
 - users.json                       one entry per account or anonymous workspace (updated with each batch)
-- state.json                       suspensions, notes, issue status, dismissed flags, announcement
+- state.json                       suspensions, notes, issue status, dismissed flags, announcement, AI settings
 - rollup/<day>.json                a finished day's totals, computed once
 
 Numbers here are counts of recorded events; nothing is estimated or written by AI.
@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -35,14 +36,39 @@ from pydantic import BaseModel, Field
 
 from .core import EngineError
 from .tenancy import PrefixedStorage
+from .usage import MAX_NOTICES as _MAX_NOTICES
+from .usage import (
+    METER_FIELDS,
+    METERS,
+    WINDOWS,
+    base_tier,
+    clean_policy,
+    clean_rule,
+    describe_change,
+    describe_extra,
+    describe_reset,
+    effective,
+    entry_of,
+    meters_view,
+    notice,
+    reset,
+    usage_key,
+)
+from .usage import apply_delta as _apply_delta
 
 log = logging.getLogger("engine.owner")
 ROOT = "_owner"
 MAX_BATCH = 2000
-KINDS = {"seen", "use", "error", "limit", "owner"}
+KINDS = {"seen", "use", "error", "limit", "owner", "ai"}   # "ai": one AI call, with its tokens and cost
+# The paid plans people can reserve before payments exist, with their monthly price per person (US dollars).
+PLANS = {"pro": 19, "team": 49}
 DISPOSABLE = {"mailinator.com", "guerrillamail.com", "10minutemail.com", "tempmail.com", "temp-mail.org", "yopmail.com", "trashmail.com",
               "sharklasers.com", "getnada.com", "dispostable.com", "maildrop.cc", "throwawaymail.com", "fakeinbox.com", "mintemail.com"}
 # What raises a flag (shown on the Abuse page as "Rules").
+# The AI routes the studio can use, and what the owner may set for them (see ai_settings()).
+AI_ROUTES = ("claude", "arc", "gemini")
+AI_DEFAULTS = {"routes": ["claude", "arc", "gemini"], "model": "claude-haiku-5-5", "effort": "low",
+               "dailyUsd": None, "userDailyUsd": None, "users": {}}
 RULES = {
     "heavy_runs_24h": 500, "heavy_ai_24h": 2000, "shared_device_accounts_7d": 3,
     "network_workspaces_24h": 10, "rate_limited_1h": 100,
@@ -95,6 +121,8 @@ class OwnerStore:
         for k in ("suspended", "notes", "issues", "dismissed"):
             doc.setdefault(k, {})
         doc.setdefault("announcement", {"text": "", "on": False})
+        doc["ai"] = ai_settings(doc.get("ai"))
+        doc["usage"] = clean_policy(doc.get("usage"))
         return doc
 
     def users(self) -> dict:
@@ -296,7 +324,10 @@ class OwnerStore:
         if not u:
             raise EngineError("No such user.", 404, "not_found")
         now = time.time() * 1000
-        evs = [e for e in self.events(now - 30 * 86_400_000) if e.get("acct") == acct]
+        mine = [e for e in self.events(now - 30 * 86_400_000) if e.get("acct") == acct]
+        evs = [e for e in mine if e["kind"] != "ai"]
+        today = _day(now)
+        ai_today = [e for e in mine if e["kind"] == "ai" and _day(e["t"]) == today]
         st = self.state()
         counts = Counter(("ai" if e.get("what") == "ai" else "runs") if e["kind"] == "use" else e["kind"] for e in evs)
         others = defaultdict(set)
@@ -312,6 +343,8 @@ class OwnerStore:
             "sharedDeviceWith": shared[:20],
             "activity": [{k: e.get(k) for k in ("t", "kind", "what", "ok", "ms", "service", "message", "city", "country")} for e in evs[-60:]][::-1],
             "suspended": st["suspended"].get(acct), "note": st["notes"].get(acct, ""),
+            "aiToday": {"usd": sum(float(e.get("usd") or 0) for e in ai_today), "calls": len(ai_today),
+                        "limit": st["ai"]["users"].get(acct), "defaultLimit": st["ai"]["userDailyUsd"]},
             "flags": [f for f in self.flags()["flags"] if acct in f.get("accts", [])],
         }
 
@@ -417,7 +450,318 @@ class OwnerStore:
         return {"flags": flags, "rules": RULES,
                 "heaviest": [{"acct": a, "who": name(a), "ai": ai[a], "runs": runs[a]} for a, _ in (ai + runs).most_common(10)]}
 
+    def ai(self, days: int = 14) -> dict:
+        """What AI cost: today (UTC) in total and per person, by route and by feature, and per day.
+        Every figure adds up the usage Claude reported for each call; ARC and Gemini calls count as calls."""
+        now = time.time() * 1000
+        today = _day(now)
+        users = self.users()
+        name = lambda a: users.get(a, {}).get("name") or users.get(a, {}).get("email") or a  # noqa: E731
+        series: dict[str, dict] = {}
+        for i in range(days):
+            d = _day(now - (days - 1 - i) * 86_400_000)
+            series[d] = {"day": d, "usd": 0.0, "calls": 0}
+        tot = {"usd": 0.0, "calls": 0, "failed": 0, "in": 0, "out": 0, "cacheRead": 0, "cacheWrite": 0}
+        per_user: dict[str, dict] = defaultdict(lambda: {"usd": 0.0, "calls": 0})
+        by_route: dict[str, dict] = defaultdict(lambda: {"usd": 0.0, "calls": 0})
+        by_feature: dict[str, dict] = defaultdict(lambda: {"usd": 0.0, "calls": 0})
+        for e in self.events(now - days * 86_400_000):
+            if e["kind"] != "ai":
+                continue
+            usd = float(e.get("usd") or 0)
+            d = _day(e["t"])
+            if d in series:
+                series[d]["usd"] += usd
+                series[d]["calls"] += 1
+            if d != today:
+                continue
+            tot["calls"] += 1
+            tot["failed"] += 0 if e.get("ok", True) else 1
+            tot["usd"] += usd
+            for k, f in (("in", "tin"), ("out", "tout"), ("cacheRead", "tcr"), ("cacheWrite", "tcw")):
+                tot[k] += int(e.get(f) or 0)
+            for bucket, key in ((per_user, e.get("acct") or "unknown"), (by_route, e.get("route") or "unknown"), (by_feature, e.get("feature") or "other")):
+                bucket[key]["usd"] += usd
+                bucket[key]["calls"] += 1
+        prompt = tot["in"] + tot["cacheRead"] + tot["cacheWrite"]
+        rows = lambda b: sorted(({"key": k, **v} for k, v in b.items()), key=lambda r: (-r["usd"], -r["calls"]))  # noqa: E731
+        return {
+            "day": today,
+            "today": {**tot, "cacheShare": (tot["cacheRead"] / prompt) if prompt else 0.0},
+            "users": [{"acct": r["key"], "who": name(r["key"]), "usd": r["usd"], "calls": r["calls"]} for r in rows(per_user)[:100]],
+            "spentByUser": {k: v["usd"] for k, v in per_user.items()},
+            "routes": rows(by_route), "features": rows(by_feature),
+            "series": list(series.values()),
+            "settings": self.state()["ai"],
+        }
+
     # -------------------------------------------------------------- owner actions
+    # -------------------------------------------------------------- reservations
+    def reserve(self, acct: str, plan: str | None, name: str | None = None, email: str | None = None) -> dict | None:
+        """A signed-in person reserves a paid plan (or cancels with None). One per person; the latest choice wins.
+        Kept in its own document, not as events, so a reservation never ages out."""
+        if plan is not None and plan not in PLANS:
+            raise EngineError("Unknown plan.", 400, "bad_plan")
+        now = int(time.time() * 1000)
+
+        def change(doc: dict) -> None:
+            if plan is None:
+                doc.pop(acct, None)
+                return
+            prev = doc.get(acct) or {}
+            doc[acct] = {"plan": plan, "at": prev["at"] if prev.get("plan") == plan else now, "first": prev.get("first", now),
+                         **{k: str(v)[:200] for k, v in (("name", name), ("email", email)) if v}}
+
+        return self.update("reservations.json", change).get(acct)
+
+    def reservations(self, acct: str | None = None, days: int = 30) -> dict:
+        """Who reserved which plan, newest first, how many per plan and per day, and what they would pay a month."""
+        doc, _ = self._doc("reservations.json", {})
+        users = self.users()
+        rows = sorted(({"acct": a, "plan": r["plan"], "at": r.get("at"), "first": r.get("first"),
+                        "name": r.get("name") or users.get(a, {}).get("name"), "email": r.get("email") or users.get(a, {}).get("email"),
+                        "country": users.get(a, {}).get("country")}
+                       for a, r in doc.items() if isinstance(r, dict) and r.get("plan") in PLANS), key=lambda r: -(r["at"] or 0))
+        now = time.time() * 1000
+        per_day = Counter(_day(r["at"]) for r in rows if r["at"] and r["at"] >= now - days * 86_400_000)
+        series = [{"day": d, "reserved": per_day.get(d, 0)} for d in (_day(now - i * 86_400_000) for i in range(days - 1, -1, -1))]
+        plans = {p: sum(1 for r in rows if r["plan"] == p) for p in PLANS}
+        return {"total": len(rows), "plans": plans, "prices": PLANS, "monthlyUsd": sum(PLANS[r["plan"]] for r in rows),
+                "series": series, "rows": rows[:500], "mine": (doc.get(acct) or None) if acct else None}
+
+    # -------------------------------------------------------------- usage limits (see usage.py)
+    def usage_policy(self) -> dict:
+        return clean_policy(self._doc("state.json", {})[0].get("usage"))
+
+    def usage_sync(self, deltas: list[dict]) -> dict:
+        """Adds what a studio server counted and returns the merged record for everyone."""
+        now = time.time() * 1000
+        clean: list[tuple[str, str, float, float, float]] = []
+        for d in deltas[:20_000]:
+            if not isinstance(d, dict):
+                continue
+            k, m = str(d.get("k") or "")[:300], d.get("m")
+            try:
+                a, x, t = float(d.get("a") or 0), float(d.get("x") or 0), float(d.get("t") or now)
+            except (TypeError, ValueError):
+                continue
+            if not k or k.startswith("__") or m not in METERS or not all(math.isfinite(v) for v in (a, x, t)) or abs(a) > 1e7:
+                continue
+            clean.append((k, m, a, max(0.0, x), min(t, now)))
+
+        def change(doc: dict) -> None:
+            glob = (doc.get("__all__") or {}).get("r")
+            for k, m, a, x, t in clean:
+                fresh = k not in doc
+                e = entry_of(doc, k)
+                if fresh and glob:
+                    e["r"] = json.loads(json.dumps(glob))
+                _apply_delta(e, m, a, x, t)
+            for k in [k for k, v in doc.items() if not k.startswith("__") and (v.get("seen") or 0) < now - 8 * 86_400_000
+                      and not any((v.get("x") or {}).values())]:
+                doc.pop(k, None)
+
+        doc = self.update("usage.json", change) if clean else self._doc("usage.json", {})[0]
+        return {"ledger": doc, "at": now}
+
+    def _usage_row(self, key: str, policy: dict, ledger: dict, users: dict, accts: list[str], now: float) -> dict:
+        tier, lim, rule = effective(policy, key, now=now)
+        mv = meters_view(ledger.get(key), lim, now)
+        u = next((users[a] for a in accts if a in users), {})
+        return {"key": key, "acct": accts[0], "accts": accts, "name": u.get("name"), "email": u.get("email"), "tier": tier,
+                "base": base_tier(key), "rule": rule, "limits": lim, "meters": mv,
+                "top": max(mv[m][w]["pct"] for m in METERS for w in WINDOWS), "last": (ledger.get(key) or {}).get("seen")}
+
+    def usage_view(self, q: str = "", limit: int = 200) -> dict:
+        """Everyone's usage against their plan, fullest first, and the owner's policy."""
+        now = time.time() * 1000
+        policy, users = self.usage_policy(), self.users()
+        ledger = self._doc("usage.json", {})[0]
+        by_key: dict[str, list[str]] = defaultdict(list)
+        for a in users:
+            by_key[usage_key(a)].append(a)
+        keys = {k for k in ledger if not k.startswith(("__", "g-", "f-"))} | set(policy["people"])
+        rows = [self._usage_row(k, policy, ledger, users, by_key.get(k) or [k], now) for k in keys]
+        ql = q.strip().lower()
+        if ql:
+            rows = [r for r in rows if ql in " ".join(str(v) for v in (r["key"], r["name"], r["email"], r["tier"]) if v).lower()]
+        rows.sort(key=lambda r: (-r["top"], -(r["last"] or 0)))
+        shared = []
+        for k, e in ledger.items():
+            if not k.startswith(("g-", "f-")):
+                continue
+            tier = "guest" if k.startswith("g-") else "free"
+            factor = policy["guestNetworkFactor"] if k.startswith("g-net:") else policy["networkFactor"] if k.startswith("f-net:") else policy["deviceFactor"]
+            lim = {f: v * factor for f, v in policy["tiers"][tier].items()}
+            mv = meters_view(e, lim, now)
+            top = max(mv[m][w]["pct"] for m in METERS for w in WINDOWS)
+            if top >= 50:
+                shared.append({"key": k, "kind": "network" if "-net:" in k else "device", "tier": tier, "factor": factor, "meters": mv, "top": top})
+        shared.sort(key=lambda r: -r["top"])
+        return {"policy": policy, "rows": rows[:limit], "total": len(rows), "near": sum(1 for r in rows if 80 <= r["top"] < 100),
+                "atLimit": sum(1 for r in rows if r["top"] >= 100), "shared": shared[:30],
+                "globalReset": (ledger.get("__all__") or {}).get("at")}
+
+    def usage_person(self, acct: str) -> dict:
+        now = time.time() * 1000
+        key = usage_key(acct)
+        users = self.users()
+        accts = sorted({a for a in users if usage_key(a) == key} | {acct}, key=lambda a: a != acct)
+        return self._usage_row(key, self.usage_policy(), self._doc("usage.json", {})[0], users, accts, now)
+
+    def usage_set_policy(self, actor: str, body: dict) -> dict:
+        """The plans' numbers, the unit weights and the shared ceilings (people's own rules are kept)."""
+        now = time.time() * 1000
+
+        def change(doc: dict) -> None:
+            old = clean_policy(doc.get("usage"))
+            merged = {**old, **{k: v for k, v in body.items() if k in ("tiers", "units", "aiCallUsd", "deviceFactor", "networkFactor", "guestNetworkFactor", "ownKeyFactor", "ownKeyTiers")}}
+            if isinstance(body.get("tiers"), dict):
+                merged["tiers"] = {t: {**old["tiers"][t], **(body["tiers"].get(t) or {})} for t in old["tiers"]}
+            if isinstance(body.get("units"), dict):
+                merged["units"] = {**old["units"], **body["units"]}
+            merged["people"] = old["people"]
+            doc["usage"] = {**clean_policy(merged), "at": now, "by": actor}
+
+        doc = self.update("state.json", change)
+        self.add([{"kind": "owner", "t": now, "actor": actor, "action": "usage_policy", "target": "plans",
+                   "reason": "; ".join(f"{k} changed" for k in body if k in ("tiers", "units", "aiCallUsd", "deviceFactor", "networkFactor", "guestNetworkFactor", "ownKeyFactor", "ownKeyTiers"))[:300]}])
+        return clean_policy(doc.get("usage"))
+
+    def usage_act(self, actor: str, acct: str, body: dict) -> dict:
+        """The owner's change for one person: plan, multiplier, own numbers, until; reset; extra usage.
+        Each change leaves the person a notice (with the owner's message, if any)."""
+        now = time.time() * 1000
+        key = usage_key(acct)
+        notes: list[dict] = []
+        did: list[str] = []
+        if any(f in body for f in ("tier", "scale", "limits", "until")):
+            old = effective(self.usage_policy(), key, now=now)
+
+            def change(doc: dict) -> None:
+                pol = clean_policy(doc.get("usage"))
+                rule = {k: v for k, v in (pol["people"].get(key) or {}).items() if k not in ("at", "by")}
+                for f in ("tier", "scale", "limits", "until"):
+                    if f in body:
+                        if body[f] in (None, "", {}, 1) and not (f == "limits" and body[f]):
+                            rule.pop(f, None)
+                        else:
+                            rule[f] = body[f]
+                r = clean_rule(rule)
+                if r:
+                    pol["people"][key] = {**r, "at": now, "by": actor}
+                else:
+                    pol["people"].pop(key, None)
+                doc["usage"] = {**pol, **{k: v for k, v in (doc.get("usage") or {}).items() if k in ("at", "by")}}
+
+            doc = self.update("state.json", change)
+            new = effective(clean_policy(doc.get("usage")), key, now=now)
+            msg = describe_change((old[0], old[1]), (new[0], new[1]), (new[2] or {}).get("until"))
+            if msg:
+                notes.append(notice("limits", *msg, now))
+            did.append(f"plan {new[0]}" + (f" ×{new[2]['scale']}" if new[2] and new[2].get("scale") else "") + (" own limits" if new[2] and new[2].get("limits") else ""))
+        rs = body.get("reset")
+        if isinstance(rs, dict):
+            meters = [m for m in (rs.get("meters") or list(METERS)) if m in METERS]
+            windows = [w for w in (rs.get("windows") or list(WINDOWS)) if w in WINDOWS]
+            if meters and windows:
+                self.update("usage.json", lambda d: reset(entry_of(d, key), meters, windows, now))
+                notes.append(notice("reset", *describe_reset(meters, windows), now))
+                did.append(f"reset {'+'.join(meters)} {'+'.join(windows)}")
+        ex = body.get("extra")
+        if isinstance(ex, dict):
+            tier, lim, _ = effective(self.usage_policy(), key, now=now)
+            free = self.usage_policy()["tiers"]["free"]
+            give: dict[str, float] = {}
+            for m in METERS:
+                try:
+                    n = float(ex.get(m) or 0)
+                except (TypeError, ValueError):
+                    n = 0
+                if 0 < n <= 100 and lim is not None:
+                    give[m] = n
+            if give:
+                def add(d: dict) -> None:
+                    e = entry_of(d, key)
+                    for m, n in give.items():
+                        per = (lim or {}).get(METER_FIELDS[m]["s"]) or free[METER_FIELDS[m]["s"]]
+                        e["x"][m] = round((e["x"].get(m) or 0) + n * per, 6)
+                    e["seen"] = max(e.get("seen") or 0, now)
+                self.update("usage.json", add)
+                notes.append(notice("extra", *describe_extra(give), now))
+                did.append("extra " + ", ".join(f"{m} {n:g}" for m, n in give.items()))
+        message = str(body.get("message") or "").strip()[:400]
+        if message:
+            if notes:
+                notes[0]["body"] = f"{notes[0]['body']} {message}"[:600]
+            else:
+                notes.append(notice("message", "A message from the studio", message, now))
+        self._notify(acct, notes)
+        if did or message:
+            self.add([{"kind": "owner", "t": now, "actor": actor, "action": "usage", "target": acct, "reason": "; ".join(did)[:300] or "message"}])
+        return self.usage_person(acct)
+
+    def usage_reset_all(self, actor: str, meters: list[str], windows: list[str], message: str = "") -> dict:
+        """Everyone's windows start again (after an outage, say); everyone gets a notice."""
+        now = time.time() * 1000
+        meters = [m for m in meters if m in METERS] or list(METERS)
+        windows = [w for w in windows if w in WINDOWS] or list(WINDOWS)
+
+        def change(d: dict) -> None:
+            for k in [k for k in d if not k.startswith("__")]:
+                reset(entry_of(d, k), meters, windows, now)
+            glob = d.setdefault("__all__", {"r": {m: {"s": 0, "w": 0} for m in METERS}})
+            for m in meters:
+                for w in windows:
+                    glob["r"].setdefault(m, {})[w] = now
+            glob["at"] = now
+
+        self.update("usage.json", change)
+        title, body = describe_reset(meters, windows)
+        n = notice("reset", title.replace("usage reset", "usage reset for everyone"), f"{body} {message.strip()[:400]}".strip(), now)
+        self._notify("__all__", [n])
+        self.add([{"kind": "owner", "t": now, "actor": actor, "action": "usage_reset_all", "target": "everyone",
+                   "reason": f"reset {'+'.join(meters)} {'+'.join(windows)}"}])
+        return {"ok": True, "at": now}
+
+    # -------------------------------------------------------------- notices people get in the studio
+    def _notify(self, acct: str, items: list[dict]) -> None:
+        if not items:
+            return
+
+        def change(doc: dict) -> None:
+            doc[acct] = (list(doc.get(acct) or []) + items)[-_MAX_NOTICES:]
+
+        self.update("notices.json", change)
+
+    def notices(self, acct: str) -> dict:
+        doc = self._doc("notices.json", {})[0]
+        seen = (doc.get("__seen__") or {}).get(acct, 0)
+        first = (self.users().get(acct) or {}).get("first") or 0
+        mine = [dict(n) for n in doc.get(acct) or []]
+        everyone = [{**n, "read": n["t"] <= seen} for n in doc.get("__all__") or [] if n["t"] >= first - 60_000]
+        out = sorted(mine + everyone, key=lambda n: -n["t"])[:_MAX_NOTICES]
+        return {"notices": out, "unread": sum(1 for n in out if not n["read"])}
+
+    def notices_read(self, acct: str, ids: list[str] | None = None) -> dict:
+        now = time.time() * 1000
+        want = set(ids or [])
+
+        def change(doc: dict) -> None:
+            for n in doc.get(acct) or []:
+                if ids is None or n["id"] in want:
+                    n["read"] = True
+            seen = doc.setdefault("__seen__", {})
+            if ids is None:
+                seen[acct] = now
+            else:
+                ts = [n["t"] for n in doc.get("__all__") or [] if n["id"] in want]
+                if ts:
+                    seen[acct] = max(seen.get(acct, 0), max(ts))
+
+        self.update("notices.json", change)
+        return self.notices(acct)
+
     def act(self, actor: str, action: str, target: str, **fields: Any) -> dict:
         now = time.time() * 1000
 
@@ -436,14 +780,56 @@ class OwnerStore:
                 doc["dismissed"][target] = now
             elif action == "announce":
                 doc["announcement"] = {"text": (fields.get("text") or "")[:500], "on": bool(fields.get("on")), "at": now}
+            elif action == "ai":
+                old, new = ai_settings(doc.get("ai")), dict(fields.get("settings") or {})
+                # Per-person limits are merged one by one; a person set to null loses their own limit.
+                if isinstance(new.get("users"), dict):
+                    new["users"] = {k: v for k, v in {**old["users"], **new["users"]}.items() if v is not None}
+                doc["ai"] = {**ai_settings({**old, **new}), "at": now, "by": actor}
             else:
                 raise EngineError("Unknown owner action.", 400, "bad_action")
 
         doc = self.update("state.json", change)
         if action != "note":
             self.add([{"kind": "owner", "t": now, "actor": actor, "action": action, "target": target,
-                       "reason": fields.get("reason"), "status": fields.get("status"), "scope": fields.get("scope")}])
+                       "reason": fields.get("reason") or (_ai_change(fields.get("settings")) if action == "ai" else None),
+                       "status": fields.get("status"), "scope": fields.get("scope")}])
         return doc
+
+
+def _money(v: Any) -> float | None:
+    """A daily limit in dollars: a number from 0 to 10,000, or None for no limit."""
+    if v is None or v == "":
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return round(min(max(f, 0.0), 10_000.0), 4) if f == f else None
+
+
+def ai_settings(raw: Any) -> dict:
+    """The owner's AI settings, cleaned: route order, Claude model and thinking, daily limits."""
+    raw = raw if isinstance(raw, dict) else {}
+    routes = [r for r in raw.get("routes", AI_DEFAULTS["routes"]) if r in AI_ROUTES] if isinstance(raw.get("routes", []), list) else []
+    routes = list(dict.fromkeys(routes))
+    model = str(raw.get("model") or AI_DEFAULTS["model"])[:60]
+    effort = raw.get("effort") if raw.get("effort") in ("low", "medium", "high") else AI_DEFAULTS["effort"]
+    users = raw.get("users") if isinstance(raw.get("users"), dict) else {}
+    out = {"routes": routes, "model": model if re.fullmatch(r"[a-z0-9.-]+", model) else AI_DEFAULTS["model"], "effort": effort,
+           "dailyUsd": _money(raw.get("dailyUsd")), "userDailyUsd": _money(raw.get("userDailyUsd")),
+           "users": {str(k)[:200]: _money(v) for k, v in list(users.items())[:2000] if _money(v) is not None}}
+    for k in ("at", "by"):
+        if raw.get(k) is not None:
+            out[k] = raw[k]
+    return out
+
+
+def _ai_change(settings: Any) -> str:
+    """The owner log's one line for an AI settings change."""
+    if not isinstance(settings, dict):
+        return "AI settings"
+    return "; ".join(f"{k} = {json.dumps(v)[:80]}" for k, v in settings.items())[:300]
 
 
 # ------------------------------------------------------------------ errors the engine itself hits
@@ -516,6 +902,7 @@ class ActionIn(BaseModel):
     status: str | None = None
     text: str | None = None
     on: bool | None = None
+    settings: dict | None = None
 
 
 @router.post("/events")
@@ -565,7 +952,35 @@ def get_state(request: Request) -> dict:
     """Suspensions and the announcement (the studio caches this to enforce suspensions)."""
     _check(request)
     st = _s().state()
-    return {"suspended": st["suspended"], "announcement": st["announcement"]}
+    return {"suspended": st["suspended"], "announcement": st["announcement"], "ai": st["ai"], "usage": st["usage"]}
+
+
+@router.get("/ai")
+def get_ai(request: Request, days: int = 14) -> dict:
+    """AI spending: today's total and per person (the studio enforces the daily limits from this), by route, feature and day."""
+    _check(request)
+    return _s().ai(max(1, min(days, 90)))
+
+
+class ReserveIn(BaseModel):
+    acct: str = Field(min_length=1, max_length=300)
+    plan: str | None = None
+    name: str | None = None
+    email: str | None = None
+
+
+@router.get("/reservations")
+def get_reservations(request: Request, acct: str = "", days: int = 30) -> dict:
+    """Plan reservations (the owner's Sales page), and with ?acct= that person's own reservation."""
+    _check(request)
+    return _s().reservations(acct or None, max(1, min(days, 365)))
+
+
+@router.post("/reservations")
+def post_reservation(body: ReserveIn, request: Request) -> dict:
+    """The studio records a signed-in person's reservation (plan) or its cancellation (plan: null)."""
+    _check(request)
+    return {"reservation": _s().reserve(body.acct, body.plan, body.name, body.email)}
 
 
 @router.get("/audit")
@@ -579,8 +994,86 @@ def get_audit(request: Request, limit: int = 100) -> dict:
 @router.post("/actions")
 def post_action(body: ActionIn, request: Request) -> dict:
     actor = _check(request)
-    doc = _s().act(actor, body.action, body.target, reason=body.reason, scope=body.scope, status=body.status, text=body.text, on=body.on)
-    return {"ok": True, "suspended": doc.get("suspended", {}), "announcement": doc.get("announcement")}
+    doc = _s().act(actor, body.action, body.target, reason=body.reason, scope=body.scope, status=body.status, text=body.text, on=body.on,
+                   settings=body.settings)
+    return {"ok": True, "suspended": doc.get("suspended", {}), "announcement": doc.get("announcement"), "ai": ai_settings(doc.get("ai"))}
+
+
+# ------------------------------------------------------------------ usage limits and notices
+class SyncIn(BaseModel):
+    deltas: list[dict] = Field(default_factory=list)
+
+
+class UsagePersonIn(BaseModel):
+    acct: str = Field(min_length=1, max_length=300)
+    tier: str | None = None
+    scale: float | None = None
+    limits: dict | None = None
+    until: float | None = None
+    reset: dict | None = None
+    extra: dict | None = None
+    message: str | None = None
+
+
+class ResetAllIn(BaseModel):
+    meters: list[str] = Field(default_factory=lambda: list(METERS))
+    windows: list[str] = Field(default_factory=lambda: list(WINDOWS))
+    message: str = ""
+
+
+class NoticesReadIn(BaseModel):
+    acct: str = Field(min_length=1, max_length=300)
+    ids: list[str] | None = None
+
+
+@router.get("/usage")
+def get_usage(request: Request, q: str = "", limit: int = 200) -> dict:
+    """Everyone's usage against their plan (fullest first) and the plans' numbers."""
+    _check(request)
+    return _s().usage_view(q, max(1, min(limit, 1000)))
+
+
+@router.get("/usage/person")
+def get_usage_person(request: Request, acct: str) -> dict:
+    _check(request)
+    return _s().usage_person(acct)
+
+
+@router.post("/usage/policy")
+def post_usage_policy(body: dict, request: Request) -> dict:
+    actor = _check(request)
+    return {"policy": _s().usage_set_policy(actor, body if isinstance(body, dict) else {})}
+
+
+@router.post("/usage/person")
+def post_usage_person(body: UsagePersonIn, request: Request) -> dict:
+    actor = _check(request)
+    return {"person": _s().usage_act(actor, body.acct, body.model_dump(exclude_unset=True, exclude={"acct"}))}
+
+
+@router.post("/usage/reset-all")
+def post_usage_reset_all(body: ResetAllIn, request: Request) -> dict:
+    actor = _check(request)
+    return _s().usage_reset_all(actor, body.meters, body.windows, body.message)
+
+
+@router.post("/usage/sync")
+def post_usage_sync(body: SyncIn, request: Request) -> dict:
+    """The studio's server sends what it counted and gets the merged record (every server's)."""
+    _check(request)
+    return _s().usage_sync(body.deltas)
+
+
+@router.get("/notices")
+def get_notices(request: Request, acct: str) -> dict:
+    _check(request)
+    return _s().notices(acct[:300])
+
+
+@router.post("/notices/read")
+def post_notices_read(body: NoticesReadIn, request: Request) -> dict:
+    _check(request)
+    return _s().notices_read(body.acct, body.ids)
 
 
 def iter_jsonl(lines: Iterable[str]) -> list[dict]:  # small helper for tests
