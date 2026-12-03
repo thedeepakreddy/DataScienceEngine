@@ -148,3 +148,23 @@ def test_ai_spending_adds_up_reported_costs(client, owner):
     detail = client.get("/v2/owner/users/email:ana@example.com", headers=owner).json()
     assert detail["aiToday"]["calls"] == 2 and abs(detail["aiToday"]["usd"] - 0.0007) < 1e-9
     assert all(a["kind"] != "ai" for a in detail["activity"])          # calls are counted here, not listed as activity
+
+
+def test_plan_reservations_are_kept_one_per_person(client, owner):
+    client.post("/v2/owner/events", headers=owner, json={"events": [{"kind": "seen", "t": now_ms(), "acct": "email:ana@example.com", "name": "Ana", "country": "IN"}]})
+    post = lambda body: client.post("/v2/owner/reservations", headers=owner, json=body)  # noqa: E731
+    assert post({"acct": "email:ana@example.com", "plan": "pro"}).json()["reservation"]["plan"] == "pro"
+    assert post({"acct": "email:bo@example.com", "plan": "team", "name": "Bo", "email": "bo@example.com"}).status_code == 200
+    assert post({"acct": "email:cy@example.com", "plan": "gold"}).status_code == 400          # only real plans
+    assert client.post("/v2/owner/reservations", headers={"X-Engine-Token": owner["X-Engine-Token"]}, json={"acct": "x", "plan": "pro"}).status_code == 403
+    first = client.get("/v2/owner/reservations?acct=email:ana@example.com", headers=owner).json()["mine"]["first"]
+    post({"acct": "email:ana@example.com", "plan": "team"})                                     # changing plan keeps one row
+    r = client.get("/v2/owner/reservations?acct=email:ana@example.com", headers=owner).json()
+    assert r["total"] == 2 and r["plans"] == {"pro": 0, "team": 2} and r["monthlyUsd"] == 98
+    assert r["mine"]["plan"] == "team" and r["mine"]["first"] == first
+    ana = next(x for x in r["rows"] if x["acct"] == "email:ana@example.com")
+    assert ana["name"] == "Ana" and ana["country"] == "IN"                                       # from what the studio saw
+    assert sum(d["reserved"] for d in r["series"]) == 2
+    post({"acct": "email:bo@example.com", "plan": None})                                         # cancelled
+    r = client.get("/v2/owner/reservations", headers=owner).json()
+    assert r["total"] == 1 and r["mine"] is None and r["prices"] == {"pro": 19, "team": 49}

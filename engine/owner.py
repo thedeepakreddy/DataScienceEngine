@@ -40,6 +40,8 @@ log = logging.getLogger("engine.owner")
 ROOT = "_owner"
 MAX_BATCH = 2000
 KINDS = {"seen", "use", "error", "limit", "owner", "ai"}   # "ai": one AI call, with its tokens and cost
+# The paid plans people can reserve before payments exist, with their monthly price per person (US dollars).
+PLANS = {"pro": 19, "team": 49}
 DISPOSABLE = {"mailinator.com", "guerrillamail.com", "10minutemail.com", "tempmail.com", "temp-mail.org", "yopmail.com", "trashmail.com",
               "sharklasers.com", "getnada.com", "dispostable.com", "maildrop.cc", "throwawaymail.com", "fakeinbox.com", "mintemail.com"}
 # What raises a flag (shown on the Abuse page as "Rules").
@@ -473,6 +475,39 @@ class OwnerStore:
         }
 
     # -------------------------------------------------------------- owner actions
+    # -------------------------------------------------------------- reservations
+    def reserve(self, acct: str, plan: str | None, name: str | None = None, email: str | None = None) -> dict | None:
+        """A signed-in person reserves a paid plan (or cancels with None). One per person; the latest choice wins.
+        Kept in its own document, not as events, so a reservation never ages out."""
+        if plan is not None and plan not in PLANS:
+            raise EngineError("Unknown plan.", 400, "bad_plan")
+        now = int(time.time() * 1000)
+
+        def change(doc: dict) -> None:
+            if plan is None:
+                doc.pop(acct, None)
+                return
+            prev = doc.get(acct) or {}
+            doc[acct] = {"plan": plan, "at": prev["at"] if prev.get("plan") == plan else now, "first": prev.get("first", now),
+                         **{k: str(v)[:200] for k, v in (("name", name), ("email", email)) if v}}
+
+        return self.update("reservations.json", change).get(acct)
+
+    def reservations(self, acct: str | None = None, days: int = 30) -> dict:
+        """Who reserved which plan, newest first, how many per plan and per day, and what they would pay a month."""
+        doc, _ = self._doc("reservations.json", {})
+        users = self.users()
+        rows = sorted(({"acct": a, "plan": r["plan"], "at": r.get("at"), "first": r.get("first"),
+                        "name": r.get("name") or users.get(a, {}).get("name"), "email": r.get("email") or users.get(a, {}).get("email"),
+                        "country": users.get(a, {}).get("country")}
+                       for a, r in doc.items() if isinstance(r, dict) and r.get("plan") in PLANS), key=lambda r: -(r["at"] or 0))
+        now = time.time() * 1000
+        per_day = Counter(_day(r["at"]) for r in rows if r["at"] and r["at"] >= now - days * 86_400_000)
+        series = [{"day": d, "reserved": per_day.get(d, 0)} for d in (_day(now - i * 86_400_000) for i in range(days - 1, -1, -1))]
+        plans = {p: sum(1 for r in rows if r["plan"] == p) for p in PLANS}
+        return {"total": len(rows), "plans": plans, "prices": PLANS, "monthlyUsd": sum(PLANS[r["plan"]] for r in rows),
+                "series": series, "rows": rows[:500], "mine": (doc.get(acct) or None) if acct else None}
+
     def act(self, actor: str, action: str, target: str, **fields: Any) -> dict:
         now = time.time() * 1000
 
@@ -671,6 +706,27 @@ def get_ai(request: Request, days: int = 14) -> dict:
     """AI spending: today's total and per person (the studio enforces the daily limits from this), by route, feature and day."""
     _check(request)
     return _s().ai(max(1, min(days, 90)))
+
+
+class ReserveIn(BaseModel):
+    acct: str = Field(min_length=1, max_length=300)
+    plan: str | None = None
+    name: str | None = None
+    email: str | None = None
+
+
+@router.get("/reservations")
+def get_reservations(request: Request, acct: str = "", days: int = 30) -> dict:
+    """Plan reservations (the owner's Sales page), and with ?acct= that person's own reservation."""
+    _check(request)
+    return _s().reservations(acct or None, max(1, min(days, 365)))
+
+
+@router.post("/reservations")
+def post_reservation(body: ReserveIn, request: Request) -> dict:
+    """The studio records a signed-in person's reservation (plan) or its cancellation (plan: null)."""
+    _check(request)
+    return {"reservation": _s().reserve(body.acct, body.plan, body.name, body.email)}
 
 
 @router.get("/audit")
