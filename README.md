@@ -443,6 +443,6 @@ python scripts/gen_contract.py              # CI checks this with --check
 The engine is **source available** under the [Business Source License 1.1](LICENSE) (BUSL-1.1), © 2026 Gorisi Deepak Reddy.
 
 - **You may** read, copy, modify and redistribute it, use it for learning, testing and development, and use it in production, including inside your own products and for your own organisation.
-- **You may not** offer it (or a modified version, or a product whose main value is its functionality) to others as a hosted, managed or embedded data science, analytics or machine-learning service without a commercial license. Ask at thedeepakreddy1@gmail.com.
+- **You may not** offer it (or a modified version, or a product whose main value is its functionality) to others as a hosted, managed or embedded data science, analytics or machine-learning service without a commercial license. Ask at support@datasciencestudio.run.place.
 - **It becomes open source:** each version switches to the GNU Affero General Public License v3.0 four years after it is published.
 - Versions published before 29 November 2026 were released under the MIT License and stay under it.
