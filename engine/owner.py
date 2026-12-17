@@ -59,7 +59,7 @@ from .usage import apply_delta as _apply_delta
 log = logging.getLogger("engine.owner")
 ROOT = "_owner"
 MAX_BATCH = 2000
-KINDS = {"seen", "use", "error", "limit", "owner", "ai"}   # "ai": one AI call, with its tokens and cost
+KINDS = {"seen", "use", "error", "limit", "owner", "ai", "mcp"}   # "ai": one AI call, with its tokens and cost; "mcp": one AI app tool call
 # The paid plans people can reserve before payments exist, with their monthly price per person (US dollars).
 PLANS = {"pro": 19, "team": 49}
 DISPOSABLE = {"mailinator.com", "guerrillamail.com", "10minutemail.com", "tempmail.com", "temp-mail.org", "yopmail.com", "trashmail.com",
@@ -248,6 +248,7 @@ class OwnerStore:
         countries = Counter(u.get("country") for u in users.values() if u.get("country"))
         methods = Counter((u.get("provider") or "anonymous") for u in users.values())
         used = Counter(e.get("what") for e in cur if e["kind"] == "use" and e.get("what"))
+        mcp = [e for e in cur if e["kind"] == "mcp"]
         active_cur = len({e["acct"] for e in cur if e.get("acct")})
         active_prev = len({e["acct"] for e in prev if e.get("acct")})
         return {
@@ -262,6 +263,14 @@ class OwnerStore:
             "countries": countries.most_common(10),
             "methods": dict(methods),
             "mostUsed": used.most_common(10),
+            # AI apps (MCP): tool calls in the period, by app, plan and tool, and how many people used them.
+            "mcp": {
+                "calls": len(mcp), "people": len({e["acct"] for e in mcp if e.get("acct")}),
+                "failed": sum(1 for e in mcp if e.get("ok") is False),
+                "apps": Counter(str(e.get("app") or "AI app") for e in mcp).most_common(8),
+                "plans": Counter(str(e.get("plan") or "?") for e in mcp).most_common(5),
+                "tools": Counter(str(e.get("tool") or "?") for e in mcp).most_common(8),
+            },
             "attention": [{"level": "high", "where": "errors", "text": f"{i['message'][:90]} — {i['users']} user{'s' if i['users'] != 1 else ''}"}
                           for i in self.issues(days=1)["issues"] if i["status"] == "new"][:3]
                          + [{"level": f["level"], "where": "abuse", "text": f"{f['kind']}: {f['who']}"} for f in self.flags(evs=cur)["flags"][:4]],

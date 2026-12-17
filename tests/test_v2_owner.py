@@ -168,3 +168,18 @@ def test_plan_reservations_are_kept_one_per_person(client, owner):
     post({"acct": "email:bo@example.com", "plan": None})                                         # cancelled
     r = client.get("/v2/owner/reservations", headers=owner).json()
     assert r["total"] == 1 and r["mine"] is None and r["prices"] == {"pro": 19, "team": 49}
+
+
+def test_ai_app_calls_in_overview(client, owner):
+    t = now_ms()
+    events = [
+        {"kind": "mcp", "t": t, "acct": "email:ana@example.com", "app": "Claude", "plan": "Pro", "tool": "stats_compare", "ok": True, "ms": 300},
+        {"kind": "mcp", "t": t, "acct": "email:ana@example.com", "app": "Claude", "plan": "Pro", "tool": "list_datasets", "ok": True, "ms": 20},
+        {"kind": "mcp", "t": t, "acct": "email:dee@example.com", "app": "ChatGPT", "plan": "Ultra", "tool": "ml_automl", "ok": False, "ms": 900},
+    ]
+    assert client.post("/v2/owner/events", json={"events": events}, headers=owner).json() == {"stored": 3}
+    m = client.get("/v2/owner/overview", headers=owner).json()["mcp"]
+    assert m["calls"] >= 3 and m["people"] >= 2 and m["failed"] >= 1
+    apps = dict(m["apps"])
+    assert apps["Claude"] >= 2 and apps["ChatGPT"] >= 1
+    assert dict(m["plans"])["Ultra"] >= 1 and dict(m["tools"])["ml_automl"] >= 1
