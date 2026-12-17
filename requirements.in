@@ -22,7 +22,8 @@ lifelines
 scikit-learn
 joblib
 # CPU-only XGBoost build: the default wheel pulls ~200 MB of CUDA libraries.
-xgboost-cpu
+xgboost-cpu ; sys_platform != "darwin"
+xgboost ; sys_platform == "darwin"
 lightgbm
 catboost
 optuna

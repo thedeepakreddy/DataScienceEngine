@@ -7,6 +7,7 @@ import pytest
 
 from engine.owner import owner_key
 from engine.usage import (
+    DEFAULT_TIERS,
     SESSION_MS,
     WEEK_MS,
     apply_delta,
@@ -76,12 +77,52 @@ def test_sync_merges_counts_from_every_server_and_ignores_counts_from_before_a_r
     assert led[k]["studio"]["s"][1] == 4 and led[k]["ai"]["w"][1] == 0.01
     client.post("/v2/owner/usage/sync", json={"deltas": [{"k": k, "m": "studio", "a": 3, "t": t + 1000}]}, headers=owner)   # another server
     person = client.get("/v2/owner/usage/person", params={"acct": k}, headers=owner).json()
-    assert person["meters"]["studio"]["s"]["used"] == 7 and person["tier"] == "free" and person["limits"]["studio5h"] == 100
+    assert person["meters"]["studio"]["s"]["used"] == 7 and person["tier"] == "free" and person["limits"]["studio5h"] == 50
 
     client.post("/v2/owner/usage/person", json={"acct": k, "reset": {"meters": ["studio"], "windows": ["s", "w"]}}, headers=owner)
     late = client.post("/v2/owner/usage/sync", json={"deltas": [{"k": k, "m": "studio", "a": 9, "t": t + 2000}]}, headers=owner).json()
     assert late["ledger"][k]["studio"]["s"] is None                  # counted before the reset: ignored
     assert late["ledger"][k]["ai"]["w"][1] == 0.01                   # AI wasn't reset
+
+
+def test_sync_keeps_rewarded_entries_for_180_days(client, owner):
+    from engine.owner import store
+
+    now = now_ms()
+    day = 86_400_000
+    x0 = {"ai": 0, "studio": 0}
+    seed = {
+        "rew9": {"seen": now - 9 * day, "x": x0, "rw": 40},
+        "rew181": {"seen": now - 181 * day, "x": x0, "rw": 40},
+        "rewEdge": {"seen": now - 180 * day + 60_000, "x": x0, "rw": 40},        # just inside 180 days: kept (only older goes)
+        "rew181gift": {"seen": now - 181 * day, "x": {"ai": 0, "studio": 2}, "rw": 40},   # extra usage left: kept as before
+        "rw0": {"seen": now - 9 * day, "x": x0, "rw": 0},                       # rw 0 is no rw
+        "plain9": {"seen": now - 9 * day, "x": x0},
+        "plain7": {"seen": now - 7 * day, "x": x0},
+    }
+    store().update("usage.json", lambda doc: (doc.clear(), doc.update(seed)))
+    led = client.post("/v2/owner/usage/sync", json={"deltas": [{"k": "k", "m": "ai", "a": 1, "t": now - 1000}]}, headers=owner).json()["ledger"]
+    assert sorted(k for k in led if not k.startswith("__")) == ["k", "plain7", "rew181gift", "rew9", "rewEdge"]
+    assert led["rew9"]["rw"] == 40
+
+
+def test_sync_reads_a_non_numeric_rw_as_no_earned_units(client, owner):
+    from engine.owner import store
+
+    now = now_ms()
+    day = 86_400_000
+    x0 = {"ai": 0, "studio": 0}
+    seed = {
+        "rwText": {"seen": now - 9 * day, "x": x0, "rw": "40"},
+        "rwBool": {"seen": now - 9 * day, "x": x0, "rw": True},
+        "rwList": {"seen": now - 9 * day, "x": x0, "rw": [1]},
+        "rwNull": {"seen": now - 9 * day, "x": x0, "rw": None},
+        "rwFloat": {"seen": now - 9 * day, "x": x0, "rw": 2.5},
+    }
+    store().update("usage.json", lambda doc: (doc.clear(), doc.update(seed)))
+    res = client.post("/v2/owner/usage/sync", json={"deltas": [{"k": "k", "m": "ai", "a": 1, "t": now - 1000}]}, headers=owner)
+    assert res.status_code == 200
+    assert sorted(k for k in res.json()["ledger"] if not k.startswith("__")) == ["k", "rwFloat"]
 
 
 def test_owner_changes_reach_the_person_as_notices(client, owner):
@@ -114,7 +155,7 @@ def test_owner_changes_reach_the_person_as_notices(client, owner):
 def test_plans_policy_and_reset_for_everyone(client, owner):
     pol = client.post("/v2/owner/usage/policy", json={"tiers": {"free": {"studio5h": 120}}, "units": {"automl": 12}, "people": {"x": {"tier": "pro"}}},
                       headers=owner).json()["policy"]
-    assert pol["tiers"]["free"]["studio5h"] == 120 and pol["tiers"]["free"]["studioWeek"] == 400 and pol["units"]["automl"] == 12
+    assert pol["tiers"]["free"]["studio5h"] == 120 and pol["tiers"]["free"]["studioWeek"] == 200 and pol["units"]["automl"] == 12
     assert "x" not in pol["people"]                                  # people's rules only change one by one
     assert client.get("/v2/owner/state", headers=owner).json()["usage"]["tiers"]["free"]["studio5h"] == 120
 
@@ -138,3 +179,8 @@ def test_usage_is_owner_only(client, owner):
     tok = {"X-Engine-Token": owner["X-Engine-Token"]}
     for method, path in (("get", "/v2/owner/usage"), ("post", "/v2/owner/usage/sync"), ("get", "/v2/owner/notices?acct=a")):
         assert getattr(client, method)(path, headers=tok, **({"json": {}} if method == "post" else {})).status_code == 403
+
+
+def test_default_tiers_match_studio():
+    assert DEFAULT_TIERS["free"] == {"ai5h": 0.05, "aiWeek": 0.25, "studio5h": 50, "studioWeek": 200, "notebooks": 1, "uploadMb": 50, "schedules": 0}
+    assert DEFAULT_TIERS["guest"] == {"ai5h": 0, "aiWeek": 0, "studio5h": 8, "studioWeek": 15, "notebooks": 0, "uploadMb": 5, "schedules": 0}

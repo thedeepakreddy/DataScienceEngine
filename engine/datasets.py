@@ -60,10 +60,10 @@ def _kind(duck_type: str) -> str:
 _TRUE_FALSE = {"true", "false", "t", "f"}
 
 
-def _csv_text_overrides(con, path: str, delim: str) -> str:
+def _csv_text_overrides(con, path: str, delim: str, sample: int = 20480) -> str:
     """DuckDB reads Yes/No (and Y/N, 1/0) columns as BOOLEAN. Keep those as the original text, so a
     "churn: Yes/No" target stays Yes/No; only genuine true/false columns become booleans."""
-    cols = con.execute(f"DESCRIBE SELECT * FROM read_csv({_lit(path)}, auto_detect=true, sample_size=20480{delim})").fetchall()
+    cols = con.execute(f"DESCRIBE SELECT * FROM read_csv({_lit(path)}, auto_detect=true, sample_size={sample}{delim})").fetchall()
     keep_text = []
     for name, kind, *_ in cols:
         if kind == "BOOLEAN":
@@ -103,9 +103,16 @@ class Datasets:
             con.execute("SET preserve_insertion_order = true")
             if ext in (".csv", ".tsv", ".txt"):
                 delim = ", delim='\\t'" if ext == ".tsv" else ""
-                types = _csv_text_overrides(con, path, delim)
-                con.execute(f"COPY (SELECT * FROM read_csv({_lit(path)}, auto_detect=true, sample_size=20480{delim}{types})) "
-                            f"TO {_lit(out)} (FORMAT parquet, COMPRESSION zstd)")
+                try:
+                    types = _csv_text_overrides(con, path, delim)
+                    con.execute(f"COPY (SELECT * FROM read_csv({_lit(path)}, auto_detect=true, sample_size=20480{delim}{types})) "
+                                f"TO {_lit(out)} (FORMAT parquet, COMPRESSION zstd)")
+                except duckdb.Error:
+                    # The first rows didn't show the whole file (a quoted comma or a text value far down).
+                    # Read every row to pick the types.
+                    types = _csv_text_overrides(con, path, delim, sample=-1)
+                    con.execute(f"COPY (SELECT * FROM read_csv({_lit(path)}, auto_detect=true, sample_size=-1, quote='\"'{delim}{types})) "
+                                f"TO {_lit(out)} (FORMAT parquet, COMPRESSION zstd)")
             elif ext in (".json", ".jsonl", ".ndjson"):
                 con.execute(f"COPY (SELECT * FROM read_json_auto({_lit(path)})) TO {_lit(out)} (FORMAT parquet, COMPRESSION zstd)")
             elif ext == ".parquet":

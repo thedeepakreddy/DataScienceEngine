@@ -33,13 +33,13 @@ TIERS = ("guest", "free", "pro", "team")
 ALL_TIERS = (*TIERS, "unlimited")
 METER_FIELDS = {"ai": {"s": "ai5h", "w": "aiWeek"}, "studio": {"s": "studio5h", "w": "studioWeek"}}
 LIMIT_FIELDS = ("ai5h", "aiWeek", "studio5h", "studioWeek", "notebooks", "uploadMb", "schedules")
-TIER_NAMES = {"guest": "Guest", "free": "Free", "pro": "Pro", "team": "Team", "unlimited": "Unlimited"}
+TIER_NAMES = {"guest": "Guest", "free": "Free", "pro": "Pro", "team": "Ultra", "unlimited": "Unlimited"}
 
 DEFAULT_TIERS: dict[str, dict[str, float]] = {
-    "guest": {"ai5h": 0, "aiWeek": 0, "studio5h": 15, "studioWeek": 30, "notebooks": 0, "uploadMb": 10, "schedules": 0},
-    "free": {"ai5h": 0.10, "aiWeek": 0.50, "studio5h": 100, "studioWeek": 400, "notebooks": 2, "uploadMb": 100, "schedules": 0},
+    "guest": {"ai5h": 0, "aiWeek": 0, "studio5h": 8, "studioWeek": 15, "notebooks": 0, "uploadMb": 5, "schedules": 0},
+    "free": {"ai5h": 0.05, "aiWeek": 0.25, "studio5h": 50, "studioWeek": 200, "notebooks": 1, "uploadMb": 50, "schedules": 0},
     "pro": {"ai5h": 1.20, "aiWeek": 5.00, "studio5h": 800, "studioWeek": 4000, "notebooks": 6, "uploadMb": 1000, "schedules": 10},
-    "team": {"ai5h": 2.00, "aiWeek": 8.00, "studio5h": 1200, "studioWeek": 6000, "notebooks": 10, "uploadMb": 2000, "schedules": 20},
+    "team": {"ai5h": 2.00, "aiWeek": 8.00, "studio5h": 2000, "studioWeek": 10000, "notebooks": 10, "uploadMb": 2000, "schedules": 20},
 }
 DEFAULT_UNITS: dict[str, float] = {
     "analysis": 1, "sql": 1, "forecast": 3, "text": 3, "train": 5, "automl": 10, "pipeline": 5,

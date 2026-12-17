@@ -7,7 +7,8 @@ is derived from ENGINE_TOKEN (so it needs no new secret, and a browser can never
 studio's proxy never forwards browser requests here.
 
 Storage: under `_owner/` on the engine's root storage, outside every workspace.
-- events/<day>/<time>-<id>.jsonl   append-only batches (sessions, usage, errors, limits, owner actions)
+- events/<day>/<time>-<id>.jsonl   append-only batches (sessions, usage, errors, limits, owner actions), written
+                                   by the engine and by the studio's server (ownerData.ts, same format)
 - users.json                       one entry per account or anonymous workspace (updated with each batch)
 - state.json                       suspensions, notes, issue status, dismissed flags, announcement, AI settings
 - rollup/<day>.json                a finished day's totals, computed once
@@ -59,6 +60,7 @@ from .usage import apply_delta as _apply_delta
 log = logging.getLogger("engine.owner")
 ROOT = "_owner"
 MAX_BATCH = 2000
+REWARD_KEEP_MS = 180 * 86_400_000   # usage entries with earned units (rw > 0) are kept this long after last seen
 KINDS = {"seen", "use", "error", "limit", "owner", "ai", "mcp"}   # "ai": one AI call, with its tokens and cost; "mcp": one AI app tool call
 # The paid plans people can reserve before payments exist, with their monthly price per person (US dollars).
 PLANS = {"pro": 19, "team": 49}
@@ -202,6 +204,11 @@ class OwnerStore:
                 if cached is None:
                     try:
                         cached = [json.loads(line) for line in self.s.get(key).decode().splitlines() if line.strip()]
+                        # The studio's server writes its batches itself (ownerData.ts); an error's
+                        # fingerprint is worked out here, so issues group the same way however it came.
+                        for e in cached:
+                            if e.get("kind") == "error" and not e.get("fp"):
+                                e["fp"] = fingerprint(str(e.get("service", "studio")), str(e.get("message", "")))
                     except Exception:  # noqa: BLE001 - a damaged batch must not hide the rest
                         log.exception("owner events %s unreadable", key)
                         cached = []
@@ -355,6 +362,18 @@ class OwnerStore:
             "aiToday": {"usd": sum(float(e.get("usd") or 0) for e in ai_today), "calls": len(ai_today),
                         "limit": st["ai"]["users"].get(acct), "defaultLimit": st["ai"]["userDailyUsd"]},
             "flags": [f for f in self.flags()["flags"] if acct in f.get("accts", [])],
+            **self._signups(acct),
+        }
+
+    def _signups(self, acct: str) -> dict:
+        """What this person signed up for before paying: a plan reservation (Sales) and a Maya Live
+        early access spot (the studio writes maya-waitlist.json). Shown on their page so they're easy to find."""
+        r = self._doc("reservations.json", {})[0].get(acct)
+        w = self._doc("maya-waitlist.json", {})[0].get(acct)
+        return {
+            "reservation": {"plan": r["plan"], "at": r.get("at")} if isinstance(r, dict) and r.get("plan") in PLANS else None,
+            "mayaSpot": {"status": w.get("status", "waiting"), "at": w.get("at"), "invitedAt": w.get("invitedAt")}
+            if isinstance(w, dict) and isinstance(w.get("email"), str) else None,
         }
 
     def issues(self, days: int = 7, status: str = "open") -> dict:
@@ -566,8 +585,15 @@ class OwnerStore:
                 if fresh and glob:
                     e["r"] = json.loads(json.dumps(glob))
                 _apply_delta(e, m, a, x, t)
+            # an entry with earned units (rw > 0) is kept until it is older than 180 days; the rest as before.
+            # rw is a number when the studio wrote it; anything else (text, a bool, damage) counts as no earned units.
+            def earned(v: dict) -> bool:
+                rw = v.get("rw")
+                return isinstance(rw, (int, float)) and not isinstance(rw, bool) and math.isfinite(rw) and rw > 0
+
             for k in [k for k, v in doc.items() if not k.startswith("__") and (v.get("seen") or 0) < now - 8 * 86_400_000
-                      and not any((v.get("x") or {}).values())]:
+                      and not any((v.get("x") or {}).values())
+                      and not (earned(v) and (v.get("seen") or 0) >= now - REWARD_KEEP_MS)]:
                 doc.pop(k, None)
 
         doc = self.update("usage.json", change) if clean else self._doc("usage.json", {})[0]

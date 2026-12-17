@@ -170,6 +170,19 @@ def test_plan_reservations_are_kept_one_per_person(client, owner):
     assert r["total"] == 1 and r["mine"] is None and r["prices"] == {"pro": 19, "team": 49}
 
 
+def test_person_page_shows_what_they_signed_up_for(client, owner):
+    """A plan reservation and a Maya Live spot both show on the person's page, so the owner can find them."""
+    acct = "email:dee@example.com"
+    client.post("/v2/owner/events", headers=owner, json={"events": [{"kind": "seen", "t": now_ms(), "acct": acct, "name": "Dee"}]})
+    page = lambda: client.get(f"/v2/owner/users/{acct}", headers=owner).json()  # noqa: E731
+    assert page()["reservation"] is None and page()["mayaSpot"] is None
+    client.post("/v2/owner/reservations", headers=owner, json={"acct": acct, "plan": "team"})
+    assert page()["reservation"]["plan"] == "team"
+    from engine import owner as owner_mod                                 # the studio writes this file itself
+    owner_mod._s().update("maya-waitlist.json", lambda d: d.update({acct: {"email": "dee@example.com", "at": 5, "status": "waiting"}}))
+    assert page()["mayaSpot"] == {"status": "waiting", "at": 5, "invitedAt": None}
+
+
 def test_ai_app_calls_in_overview(client, owner):
     t = now_ms()
     events = [

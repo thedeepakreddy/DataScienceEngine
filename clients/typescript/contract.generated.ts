@@ -2,7 +2,7 @@
 // change the engine, then run `python scripts/gen_contract.py`.
 /* eslint-disable */
 
-export const CONTRACT_HASH = "92a0d56c36ad3a10";
+export const CONTRACT_HASH = "e6679b05b06d12e3";
 
 export const ENGINE_VERSION = "2.0.0";
 
@@ -21,6 +21,7 @@ export type CapabilityName =
   | "connect.bigquery"
   | "connect.gcs"
   | "connect.sql"
+  | "connect.tables"
   | "connect.url"
   | "data.estimate"
   | "data.outliers"
@@ -34,6 +35,12 @@ export type CapabilityName =
   | "exp.sample_size"
   | "exp.sequential"
   | "exp.srm"
+  | "live.check"
+  | "live.drill"
+  | "live.gaps"
+  | "live.pattern"
+  | "live.preview"
+  | "live.runout"
   | "ml.automl"
   | "ml.explain"
   | "ml.fairness"
@@ -280,12 +287,18 @@ export interface ConnectGcsParams {
 
 /** Parameters of `connect.sql` — Import from a database. */
 export interface ConnectSqlParams {
-  engine: "postgresql" | "mysql";
-  host: string;
+  /** A connection link (postgresql://user:pass@host:5432/db or mysql://…). Fills the fields below. Default: null. */
+  url?: string | null;
+  /** Default: "postgresql". */
+  engine?: "postgresql" | "mysql";
+  /** Default: "". */
+  host?: string;
   /** Default: null. */
   port?: number | null;
-  database: string;
-  user: string;
+  /** Default: "". */
+  database?: string;
+  /** Default: "". */
+  user?: string;
   /** Default: "". */
   password?: string;
   /** (maxLength 100000) */
@@ -294,16 +307,40 @@ export interface ConnectSqlParams {
   max_rows?: number;
   /** Default: true. */
   ssl?: boolean;
+  /** Overrides ssl: prefer, require, verify-full or disable. Taken from the connection link when it has sslmode. Default: null. */
+  ssl_mode?: "prefer" | "require" | "verify-full" | "disable" | null;
   /** Default: "database". */
   name?: string;
 }
 
+/** Parameters of `connect.tables` — Look inside a database. */
+export interface ConnectTablesParams {
+  /** A connection link (postgresql://user:pass@host:5432/db or mysql://…). Fills the fields below. Default: null. */
+  url?: string | null;
+  /** Default: "postgresql". */
+  engine?: "postgresql" | "mysql";
+  /** Default: "". (maxLength 253) */
+  host?: string;
+  /** Default: null. */
+  port?: number | null;
+  /** Default: "". (maxLength 128) */
+  database?: string;
+  /** Default: "". (maxLength 128) */
+  user?: string;
+  /** Default: "". (maxLength 1024) */
+  password?: string;
+  /** Default: "prefer". */
+  ssl_mode?: "prefer" | "require" | "verify-full" | "disable";
+  /** Default: 500. (minimum 1, maximum 2000) */
+  max_tables?: number;
+}
+
 /** Parameters of `connect.url` — Import from a web address. */
 export interface ConnectUrlParams {
-  /** (maxLength 2000) */
+  /** (maxLength 4000) */
   url: string;
   /** Default: "auto". */
-  format?: "auto" | "csv" | "tsv" | "json" | "parquet" | "xlsx";
+  format?: "auto" | "csv" | "tsv" | "json" | "jsonl" | "parquet" | "xlsx" | "html";
   /** Default: null. */
   name?: string | null;
 }
@@ -590,6 +627,352 @@ export interface ExpSrmParams {
   observed: Array<number>;
   /** Default: null. */
   expected_share?: Array<number> | null;
+}
+
+export interface LiveCheckMeasure {
+  agg: "count" | "sum" | "avg" | "min" | "max" | "count_distinct";
+  /** Default: null. */
+  column?: string | null;
+}
+
+export interface LiveCheckFilter {
+  column: string;
+  op: "=" | "!=" | ">" | ">=" | "<" | "<=" | "in" | "not_in" | "is_null" | "not_null";
+  /** Default: null. */
+  value?: unknown;
+}
+
+export interface LiveCheckWatchSpec {
+  /** Default: 1. */
+  v?: 1;
+  source: LiveCheckSource;
+  time_column: string;
+  /** Default: "1h". */
+  bucket?: "5m" | "15m" | "1h" | "1d";
+  measure: LiveCheckMeasure;
+  /** (maxItems 10) */
+  filters?: Array<LiveCheckFilter>;
+  /** (maxItems 3) */
+  dimensions?: Array<string>;
+  /** Default: 28. (minimum 7, maximum 400) */
+  lookback_days?: number;
+}
+
+/** Parameters of `live.check` — Check a watched number. */
+export interface LiveCheckParams {
+  engine: "postgresql" | "mysql";
+  /** (minLength 1, maxLength 253) */
+  host: string;
+  /** Default: null. */
+  port?: number | null;
+  /** (minLength 1, maxLength 128) */
+  database: string;
+  /** (minLength 1, maxLength 128) */
+  user: string;
+  /** Default: "". (maxLength 1024) */
+  password?: string;
+  /** Default: "prefer". */
+  ssl_mode?: "prefer" | "require" | "verify-full" | "disable";
+  spec: LiveCheckWatchSpec;
+  /** Judge as of this ISO moment (UTC). Defaults to now; for tests. Default: null. */
+  now?: string | null;
+}
+
+export interface LiveCheckSource {
+  /** (maxLength 130) */
+  table: string;
+}
+
+export interface LiveDrillMeasure {
+  agg: "count" | "sum" | "avg" | "min" | "max" | "count_distinct";
+  /** Default: null. */
+  column?: string | null;
+}
+
+export interface LiveDrillFilter {
+  column: string;
+  op: "=" | "!=" | ">" | ">=" | "<" | "<=" | "in" | "not_in" | "is_null" | "not_null";
+  /** Default: null. */
+  value?: unknown;
+}
+
+export interface LiveDrillWatchSpec {
+  /** Default: 1. */
+  v?: 1;
+  source: LiveDrillSource;
+  time_column: string;
+  /** Default: "1h". */
+  bucket?: "5m" | "15m" | "1h" | "1d";
+  measure: LiveDrillMeasure;
+  /** (maxItems 10) */
+  filters?: Array<LiveDrillFilter>;
+  /** (maxItems 3) */
+  dimensions?: Array<string>;
+  /** Default: 28. (minimum 7, maximum 400) */
+  lookback_days?: number;
+}
+
+/** Parameters of `live.drill` — Break a watched number down. */
+export interface LiveDrillParams {
+  engine: "postgresql" | "mysql";
+  /** (minLength 1, maxLength 253) */
+  host: string;
+  /** Default: null. */
+  port?: number | null;
+  /** (minLength 1, maxLength 128) */
+  database: string;
+  /** (minLength 1, maxLength 128) */
+  user: string;
+  /** Default: "". (maxLength 1024) */
+  password?: string;
+  /** Default: "prefer". */
+  ssl_mode?: "prefer" | "require" | "verify-full" | "disable";
+  spec: LiveDrillWatchSpec;
+  /** Judge as of this ISO moment (UTC). Defaults to now; for tests. Default: null. */
+  now?: string | null;
+  /** Column to break the number down by. */
+  dimension: string;
+  /** How many of the latest finished buckets to look at. Default: 1. (minimum 1, maximum 48) */
+  window_buckets?: number;
+  /** usual: the same slots in up to 4 earlier seasons (median). previous: the window just before. Default: "usual". */
+  compare?: "usual" | "previous";
+}
+
+export interface LiveDrillSource {
+  /** (maxLength 130) */
+  table: string;
+}
+
+export interface LiveGapsMeasure {
+  agg: "count" | "sum" | "avg" | "min" | "max" | "count_distinct";
+  /** Default: null. */
+  column?: string | null;
+}
+
+export interface LiveGapsFilter {
+  column: string;
+  op: "=" | "!=" | ">" | ">=" | "<" | "<=" | "in" | "not_in" | "is_null" | "not_null";
+  /** Default: null. */
+  value?: unknown;
+}
+
+export interface LiveGapsWatchSpec {
+  /** Default: 1. */
+  v?: 1;
+  source: LiveGapsSource;
+  time_column: string;
+  /** Default: "1h". */
+  bucket?: "5m" | "15m" | "1h" | "1d";
+  measure: LiveGapsMeasure;
+  /** (maxItems 10) */
+  filters?: Array<LiveGapsFilter>;
+  /** (maxItems 3) */
+  dimensions?: Array<string>;
+  /** Default: 28. (minimum 7, maximum 400) */
+  lookback_days?: number;
+}
+
+/** Parameters of `live.gaps` — Find customers who have gone quiet. */
+export interface LiveGapsParams {
+  engine: "postgresql" | "mysql";
+  /** (minLength 1, maxLength 253) */
+  host: string;
+  /** Default: null. */
+  port?: number | null;
+  /** (minLength 1, maxLength 128) */
+  database: string;
+  /** (minLength 1, maxLength 128) */
+  user: string;
+  /** Default: "". (maxLength 1024) */
+  password?: string;
+  /** Default: "prefer". */
+  ssl_mode?: "prefer" | "require" | "verify-full" | "disable";
+  spec: LiveGapsWatchSpec;
+  /** Judge as of this ISO moment (UTC). Defaults to now; for tests. Default: null. */
+  now?: string | null;
+  /** Who goes quiet: a customer, account or store column. */
+  entity_column: string;
+  /** What each one is worth (summed). Without it, the number of active days. Default: null. */
+  value_column?: string | null;
+  /** Active days needed before a usual gap is trusted. Default: 6. (minimum 3, maximum 100) */
+  min_events?: number;
+  /** Default: 180. (minimum 14, maximum 400) */
+  history_days?: number;
+  /** Default: 10. (minimum 1, maximum 50) */
+  top?: number;
+}
+
+export interface LiveGapsSource {
+  /** (maxLength 130) */
+  table: string;
+}
+
+export interface LivePatternShape {
+  direction: "up" | "down";
+  /** Default: null. */
+  change_pct?: number | null;
+  /** Default: null. */
+  z?: number | null;
+  /** Default: 1. (minimum 1, maximum 10000) */
+  buckets_to_peak?: number;
+  /** (maxItems 9) */
+  segments?: Array<LivePatternSegment>;
+}
+
+export interface LivePatternPastShape {
+  direction: "up" | "down";
+  /** Default: null. */
+  change_pct?: number | null;
+  /** Default: null. */
+  z?: number | null;
+  /** Default: 1. (minimum 1, maximum 10000) */
+  buckets_to_peak?: number;
+  /** (maxItems 9) */
+  segments?: Array<LivePatternSegment>;
+  /** (maxLength 64) */
+  id: string;
+  /** (maxLength 40) */
+  opened_at: string;
+}
+
+/** Parameters of `live.pattern` — Compare an incident with earlier ones. */
+export interface LivePatternParams {
+  current: LivePatternShape;
+  /** (maxItems 200) */
+  past?: Array<LivePatternPastShape>;
+  /** Default: 0.85. (minimum 0.5, maximum 1.0) */
+  threshold?: number;
+}
+
+export interface LivePatternSegment {
+  /** (maxLength 64) */
+  dimension: string;
+  /** (maxLength 200) */
+  value: string;
+  /** (minimum -10, maximum 10) */
+  share: number;
+}
+
+export interface LivePreviewMeasure {
+  agg: "count" | "sum" | "avg" | "min" | "max" | "count_distinct";
+  /** Default: null. */
+  column?: string | null;
+}
+
+export interface LivePreviewFilter {
+  column: string;
+  op: "=" | "!=" | ">" | ">=" | "<" | "<=" | "in" | "not_in" | "is_null" | "not_null";
+  /** Default: null. */
+  value?: unknown;
+}
+
+export interface LivePreviewWatchSpec {
+  /** Default: 1. */
+  v?: 1;
+  source: LivePreviewSource;
+  time_column: string;
+  /** Default: "1h". */
+  bucket?: "5m" | "15m" | "1h" | "1d";
+  measure: LivePreviewMeasure;
+  /** (maxItems 10) */
+  filters?: Array<LivePreviewFilter>;
+  /** (maxItems 3) */
+  dimensions?: Array<string>;
+  /** Default: 28. (minimum 7, maximum 400) */
+  lookback_days?: number;
+}
+
+/** Parameters of `live.preview` — Preview a watch. */
+export interface LivePreviewParams {
+  engine: "postgresql" | "mysql";
+  /** (minLength 1, maxLength 253) */
+  host: string;
+  /** Default: null. */
+  port?: number | null;
+  /** (minLength 1, maxLength 128) */
+  database: string;
+  /** (minLength 1, maxLength 128) */
+  user: string;
+  /** Default: "". (maxLength 1024) */
+  password?: string;
+  /** Default: "prefer". */
+  ssl_mode?: "prefer" | "require" | "verify-full" | "disable";
+  spec: LivePreviewWatchSpec;
+  /** Judge as of this ISO moment (UTC). Defaults to now; for tests. Default: null. */
+  now?: string | null;
+}
+
+export interface LivePreviewSource {
+  /** (maxLength 130) */
+  table: string;
+}
+
+export interface LiveRunoutMeasure {
+  agg: "count" | "sum" | "avg" | "min" | "max" | "count_distinct";
+  /** Default: null. */
+  column?: string | null;
+}
+
+export interface LiveRunoutFilter {
+  column: string;
+  op: "=" | "!=" | ">" | ">=" | "<" | "<=" | "in" | "not_in" | "is_null" | "not_null";
+  /** Default: null. */
+  value?: unknown;
+}
+
+export interface LiveRunoutWatchSpec {
+  /** Default: 1. */
+  v?: 1;
+  source: LiveRunoutSource;
+  time_column: string;
+  /** Default: "1h". */
+  bucket?: "5m" | "15m" | "1h" | "1d";
+  measure: LiveRunoutMeasure;
+  /** (maxItems 10) */
+  filters?: Array<LiveRunoutFilter>;
+  /** (maxItems 3) */
+  dimensions?: Array<string>;
+  /** Default: 28. (minimum 7, maximum 400) */
+  lookback_days?: number;
+}
+
+export interface LiveRunoutStockSource {
+  /** (maxLength 130) */
+  table: string;
+  column: string;
+  /** (maxItems 10) */
+  filters?: Array<LiveRunoutFilter>;
+}
+
+/** Parameters of `live.runout` — Forecast when stock runs out. */
+export interface LiveRunoutParams {
+  engine: "postgresql" | "mysql";
+  /** (minLength 1, maxLength 253) */
+  host: string;
+  /** Default: null. */
+  port?: number | null;
+  /** (minLength 1, maxLength 128) */
+  database: string;
+  /** (minLength 1, maxLength 128) */
+  user: string;
+  /** Default: "". (maxLength 1024) */
+  password?: string;
+  /** Default: "prefer". */
+  ssl_mode?: "prefer" | "require" | "verify-full" | "disable";
+  spec: LiveRunoutWatchSpec;
+  /** Judge as of this ISO moment (UTC). Defaults to now; for tests. Default: null. */
+  now?: string | null;
+  /** Where the stock left is: SUM(column) over this table and filters, read now. Default: null. */
+  stock?: LiveRunoutStockSource | null;
+  /** A fixed stock or capacity, when it isn't in the database. Default: null. */
+  stock_value?: number | null;
+  /** How far ahead the user cares about. Default: 7. (minimum 1, maximum 30) */
+  horizon_days?: number;
+}
+
+export interface LiveRunoutSource {
+  /** (maxLength 130) */
+  table: string;
 }
 
 /** Parameters of `ml.automl` — AutoML (train and compare models). */
@@ -1282,6 +1665,7 @@ export interface CapabilityParams {
   "connect.bigquery": ConnectBigqueryParams;
   "connect.gcs": ConnectGcsParams;
   "connect.sql": ConnectSqlParams;
+  "connect.tables": ConnectTablesParams;
   "connect.url": ConnectUrlParams;
   "data.estimate": DataEstimateParams;
   "data.outliers": DataOutliersParams;
@@ -1295,6 +1679,12 @@ export interface CapabilityParams {
   "exp.sample_size": ExpSampleSizeParams;
   "exp.sequential": ExpSequentialParams;
   "exp.srm": ExpSrmParams;
+  "live.check": LiveCheckParams;
+  "live.drill": LiveDrillParams;
+  "live.gaps": LiveGapsParams;
+  "live.pattern": LivePatternParams;
+  "live.preview": LivePreviewParams;
+  "live.runout": LiveRunoutParams;
   "ml.automl": MlAutomlParams;
   "ml.explain": MlExplainParams;
   "ml.fairness": MlFairnessParams;
@@ -1530,11 +1920,23 @@ export const CAPABILITIES: Record<CapabilityName, CapabilityInfo> = {
       "import"
     ]
   },
+  "connect.tables": {
+    "name": "connect.tables",
+    "area": "connect",
+    "title": "Look inside a database",
+    "summary": "Connects to PostgreSQL or MySQL read-only and lists its tables and columns, without reading any rows. Says whether the user could write, so you can switch to a read-only user.",
+    "needsDataset": false,
+    "heavy": false,
+    "cacheable": false,
+    "tags": [
+      "import"
+    ]
+  },
   "connect.url": {
     "name": "connect.url",
     "area": "connect",
     "title": "Import from a web address",
-    "summary": "Downloads a CSV, TSV, JSON, Parquet or Excel file from a public https URL into a new dataset.",
+    "summary": "Downloads a data file from a public web address into a new dataset: CSV, TSV, JSON, Parquet or Excel, also zipped or gzipped. Share links from GitHub, Google Sheets, Google Drive, Dropbox, OneDrive, Box and Hugging Face work as they are, and a web page gives its biggest table.",
     "needsDataset": false,
     "heavy": true,
     "cacheable": false,
@@ -1696,6 +2098,81 @@ export const CAPABILITIES: Record<CapabilityName, CapabilityInfo> = {
     "tags": [
       "experiments",
       "quality"
+    ]
+  },
+  "live.check": {
+    "name": "live.check",
+    "area": "connect",
+    "title": "Check a watched number",
+    "summary": "Reads one number from a database over time (read-only, aggregated in the database), judges the last finished bucket against its normal band and says which values explain a move. Used by DSS Live.",
+    "needsDataset": false,
+    "heavy": false,
+    "cacheable": false,
+    "tags": [
+      "live",
+      "anomaly"
+    ]
+  },
+  "live.drill": {
+    "name": "live.drill",
+    "area": "connect",
+    "title": "Break a watched number down",
+    "summary": "Splits a watched count or sum by one column over the latest buckets and compares each value with its usual level or the window before, so a follow-up question gets a real answer. Used by DSS Live.",
+    "needsDataset": false,
+    "heavy": false,
+    "cacheable": false,
+    "tags": [
+      "live"
+    ]
+  },
+  "live.gaps": {
+    "name": "live.gaps",
+    "area": "connect",
+    "title": "Find customers who have gone quiet",
+    "summary": "For every customer (or any entity) with enough history, compares the days since its last activity with its own usual gap (median) and its 95th percentile gap, and lists the quiet ones by what they are worth. Used by DSS Live.",
+    "needsDataset": false,
+    "heavy": false,
+    "cacheable": false,
+    "tags": [
+      "live",
+      "customers"
+    ]
+  },
+  "live.pattern": {
+    "name": "live.pattern",
+    "area": "connect",
+    "title": "Compare an incident with earlier ones",
+    "summary": "Compares a new incident's shape (direction, depth, size, speed and which segments moved) with earlier incidents of the same watch by cosine similarity, and names the closest one when it is at least the threshold. Used by DSS Live.",
+    "needsDataset": false,
+    "heavy": false,
+    "cacheable": false,
+    "tags": [
+      "live"
+    ]
+  },
+  "live.preview": {
+    "name": "live.preview",
+    "area": "connect",
+    "title": "Preview a watch",
+    "summary": "Runs a watch once without saving it: the recent series, its normal band and how the last bucket looks.",
+    "needsDataset": false,
+    "heavy": false,
+    "cacheable": false,
+    "tags": [
+      "live"
+    ]
+  },
+  "live.runout": {
+    "name": "live.runout",
+    "area": "connect",
+    "title": "Forecast when stock runs out",
+    "summary": "Forecasts daily demand from a watched count or sum (the ts.forecast seasonal naive, ETS and Theta models, averaged), reads the stock left (a column total or a fixed number) and finds the day the running total passes it, with a 90% range from rolling backtests. Used by DSS Live.",
+    "needsDataset": false,
+    "heavy": false,
+    "cacheable": false,
+    "tags": [
+      "live",
+      "forecasting"
     ]
   },
   "ml.automl": {

@@ -1,7 +1,7 @@
 # Engine capabilities
 
 Generated from engine 2.0.0 by `scripts/gen_contract.py`; do not edit by hand.
-66 capabilities. Run one with `POST /v2/run/{name}`; TypeScript parameter types for every capability are in `clients/typescript/contract.generated.ts`.
+73 capabilities. Run one with `POST /v2/run/{name}`; TypeScript parameter types for every capability are in `clients/typescript/contract.generated.ts`.
 
 ## bayes
 
@@ -209,28 +209,161 @@ Dataset: not needed · long-running (job by default) · not cached
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `engine` | `"postgresql" \| "mysql"` | yes |  |  |
-| `host` | `string` | yes |  |  |
+| `url` | `string \| null` |  | null | A connection link (postgresql://user:pass@host:5432/db or mysql://…). Fills the fields below. |
+| `engine` | `"postgresql" \| "mysql"` |  | "postgresql" |  |
+| `host` | `string` |  | "" |  |
 | `port` | `number \| null` |  | null |  |
-| `database` | `string` | yes |  |  |
-| `user` | `string` | yes |  |  |
+| `database` | `string` |  | "" |  |
+| `user` | `string` |  | "" |  |
 | `password` | `string` |  | "" |  |
 | `query` | `string` | yes |  |  |
 | `max_rows` | `number` |  | 5000000 |  |
 | `ssl` | `boolean` |  | true |  |
+| `ssl_mode` | `"prefer" \| "require" \| "verify-full" \| "disable" \| null` |  | null | Overrides ssl: prefer, require, verify-full or disable. Taken from the connection link when it has sslmode. |
 | `name` | `string` |  | "database" |  |
+
+### `connect.tables` — Look inside a database
+
+Connects to PostgreSQL or MySQL read-only and lists its tables and columns, without reading any rows. Says whether the user could write, so you can switch to a read-only user.
+
+Dataset: not needed · quick · not cached
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `url` | `string \| null` |  | null | A connection link (postgresql://user:pass@host:5432/db or mysql://…). Fills the fields below. |
+| `engine` | `"postgresql" \| "mysql"` |  | "postgresql" |  |
+| `host` | `string` |  | "" |  |
+| `port` | `number \| null` |  | null |  |
+| `database` | `string` |  | "" |  |
+| `user` | `string` |  | "" |  |
+| `password` | `string` |  | "" |  |
+| `ssl_mode` | `"prefer" \| "require" \| "verify-full" \| "disable"` |  | "prefer" |  |
+| `max_tables` | `number` |  | 500 |  |
 
 ### `connect.url` — Import from a web address
 
-Downloads a CSV, TSV, JSON, Parquet or Excel file from a public https URL into a new dataset.
+Downloads a data file from a public web address into a new dataset: CSV, TSV, JSON, Parquet or Excel, also zipped or gzipped. Share links from GitHub, Google Sheets, Google Drive, Dropbox, OneDrive, Box and Hugging Face work as they are, and a web page gives its biggest table.
 
 Dataset: not needed · long-running (job by default) · not cached
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `url` | `string` | yes |  |  |
-| `format` | `"auto" \| "csv" \| "tsv" \| "json" \| "parquet" \| "xlsx"` |  | "auto" |  |
+| `format` | `"auto" \| "csv" \| "tsv" \| "json" \| "jsonl" \| "parquet" \| "xlsx" \| "html"` |  | "auto" |  |
 | `name` | `string \| null` |  | null |  |
+
+### `live.check` — Check a watched number
+
+Reads one number from a database over time (read-only, aggregated in the database), judges the last finished bucket against its normal band and says which values explain a move. Used by DSS Live.
+
+Dataset: not needed · quick · not cached
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `engine` | `"postgresql" \| "mysql"` | yes |  |  |
+| `host` | `string` | yes |  |  |
+| `port` | `number \| null` |  | null |  |
+| `database` | `string` | yes |  |  |
+| `user` | `string` | yes |  |  |
+| `password` | `string` |  | "" |  |
+| `ssl_mode` | `"prefer" \| "require" \| "verify-full" \| "disable"` |  | "prefer" |  |
+| `spec` | `WatchSpec` | yes |  |  |
+| `now` | `string \| null` |  | null | Judge as of this ISO moment (UTC). Defaults to now; for tests. |
+
+### `live.drill` — Break a watched number down
+
+Splits a watched count or sum by one column over the latest buckets and compares each value with its usual level or the window before, so a follow-up question gets a real answer. Used by DSS Live.
+
+Dataset: not needed · quick · not cached
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `engine` | `"postgresql" \| "mysql"` | yes |  |  |
+| `host` | `string` | yes |  |  |
+| `port` | `number \| null` |  | null |  |
+| `database` | `string` | yes |  |  |
+| `user` | `string` | yes |  |  |
+| `password` | `string` |  | "" |  |
+| `ssl_mode` | `"prefer" \| "require" \| "verify-full" \| "disable"` |  | "prefer" |  |
+| `spec` | `WatchSpec` | yes |  |  |
+| `now` | `string \| null` |  | null | Judge as of this ISO moment (UTC). Defaults to now; for tests. |
+| `dimension` | `string` | yes |  | Column to break the number down by. |
+| `window_buckets` | `number` |  | 1 | How many of the latest finished buckets to look at. |
+| `compare` | `"usual" \| "previous"` |  | "usual" | usual: the same slots in up to 4 earlier seasons (median). previous: the window just before. |
+
+### `live.gaps` — Find customers who have gone quiet
+
+For every customer (or any entity) with enough history, compares the days since its last activity with its own usual gap (median) and its 95th percentile gap, and lists the quiet ones by what they are worth. Used by DSS Live.
+
+Dataset: not needed · quick · not cached
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `engine` | `"postgresql" \| "mysql"` | yes |  |  |
+| `host` | `string` | yes |  |  |
+| `port` | `number \| null` |  | null |  |
+| `database` | `string` | yes |  |  |
+| `user` | `string` | yes |  |  |
+| `password` | `string` |  | "" |  |
+| `ssl_mode` | `"prefer" \| "require" \| "verify-full" \| "disable"` |  | "prefer" |  |
+| `spec` | `WatchSpec` | yes |  |  |
+| `now` | `string \| null` |  | null | Judge as of this ISO moment (UTC). Defaults to now; for tests. |
+| `entity_column` | `string` | yes |  | Who goes quiet: a customer, account or store column. |
+| `value_column` | `string \| null` |  | null | What each one is worth (summed). Without it, the number of active days. |
+| `min_events` | `number` |  | 6 | Active days needed before a usual gap is trusted. |
+| `history_days` | `number` |  | 180 |  |
+| `top` | `number` |  | 10 |  |
+
+### `live.pattern` — Compare an incident with earlier ones
+
+Compares a new incident's shape (direction, depth, size, speed and which segments moved) with earlier incidents of the same watch by cosine similarity, and names the closest one when it is at least the threshold. Used by DSS Live.
+
+Dataset: not needed · quick · not cached
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `current` | `Shape` | yes |  |  |
+| `past` | `Array<PastShape>` |  |  |  |
+| `threshold` | `number` |  | 0.85 |  |
+
+### `live.preview` — Preview a watch
+
+Runs a watch once without saving it: the recent series, its normal band and how the last bucket looks.
+
+Dataset: not needed · quick · not cached
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `engine` | `"postgresql" \| "mysql"` | yes |  |  |
+| `host` | `string` | yes |  |  |
+| `port` | `number \| null` |  | null |  |
+| `database` | `string` | yes |  |  |
+| `user` | `string` | yes |  |  |
+| `password` | `string` |  | "" |  |
+| `ssl_mode` | `"prefer" \| "require" \| "verify-full" \| "disable"` |  | "prefer" |  |
+| `spec` | `WatchSpec` | yes |  |  |
+| `now` | `string \| null` |  | null | Judge as of this ISO moment (UTC). Defaults to now; for tests. |
+
+### `live.runout` — Forecast when stock runs out
+
+Forecasts daily demand from a watched count or sum (the ts.forecast seasonal naive, ETS and Theta models, averaged), reads the stock left (a column total or a fixed number) and finds the day the running total passes it, with a 90% range from rolling backtests. Used by DSS Live.
+
+Dataset: not needed · quick · not cached
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `engine` | `"postgresql" \| "mysql"` | yes |  |  |
+| `host` | `string` | yes |  |  |
+| `port` | `number \| null` |  | null |  |
+| `database` | `string` | yes |  |  |
+| `user` | `string` | yes |  |  |
+| `password` | `string` |  | "" |  |
+| `ssl_mode` | `"prefer" \| "require" \| "verify-full" \| "disable"` |  | "prefer" |  |
+| `spec` | `WatchSpec` | yes |  |  |
+| `now` | `string \| null` |  | null | Judge as of this ISO moment (UTC). Defaults to now; for tests. |
+| `stock` | `StockSource \| null` |  | null | Where the stock left is: SUM(column) over this table and filters, read now. |
+| `stock_value` | `number \| null` |  | null | A fixed stock or capacity, when it isn't in the database. |
+| `horizon_days` | `number` |  | 7 | How far ahead the user cares about. |
 
 ## data
 

@@ -1,4 +1,6 @@
 """Engine v2, phase 1: profiling, estimates, rules, outliers, PII, recipes, connectors."""
+import os
+
 import numpy as np
 import pytest
 from conftest import run, upload_rows
@@ -190,3 +192,123 @@ def test_api_import_auth_and_pagination(client, monkeypatch):
     monkeypatch.setattr(dc.requests, "get", lambda url, **_: nxt[url])
     r2 = run(client, "connect.api", url="https://api.example.com/a", pagination="next_link")
     assert r2["records"] == 2 and seen == ["api.example.com", "api.example.com"]
+
+
+# ---- connect.tables: look inside a database (used by the studio and by DSS Live's "Test connection")
+
+LIVE_PG = os.environ.get("ENGINE_TEST_POSTGRES_URL")  # postgres://user@host:port/db with CREATE ROLE rights
+
+
+def test_tables_refuses_private_hosts_with_a_code(client):
+    for host in ("127.0.0.1", "10.1.2.3", "169.254.169.254", "localhost", "::1"):
+        r = run(client, "connect.tables", engine="postgresql", host=host, database="x", user="u", password="secret-pw")
+        assert r["ok"] is False and r["error"] == "private_host", host
+        assert "secret-pw" not in str(r)
+
+
+@pytest.mark.parametrize("message,code", [
+    ('FATAL:  password authentication failed for user "u"', "auth"),
+    ("(1045, \"Access denied for user 'u'@'x'\")", "auth"),
+    ('FATAL:  database "shop" does not exist', "database"),
+    ("(1049, \"Unknown database 'shop'\")", "database"),
+    ("connection to server at \"1.2.3.4\", port 5432 failed: Connection refused", "unreachable"),
+    ("could not translate host name \"nope.example\" to address", "unreachable"),
+    ("(2003, \"Can't connect to MySQL server on 'x'\")", "unreachable"),
+    ("timeout expired", "timeout"),
+    ("canceling statement due to statement timeout", "timeout"),
+    ("SSL connection has been closed unexpectedly", "ssl"),
+    ("something else entirely", "failed"),
+    # A missing table or column is not a missing database: the query's own error is shown instead.
+    ('(psycopg2.errors.UndefinedTable) relation "rnc_database" does not exist', "failed"),
+    ('column "display" does not exist', "failed"),
+    ("(1146, \"Table 'Rfam.nope' doesn't exist\")", "failed"),
+])
+def test_tables_error_codes(message, code):
+    from engine.capabilities.data_connectors import classify_db_error
+    assert classify_db_error(message) == code
+
+
+@pytest.mark.parametrize("message,needle", [
+    ("Your default credentials were not found.", "no Google Cloud sign-in"),
+    ("403 Access Denied: User does not have bigquery.jobs.create permission in project x.", "BigQuery Job User"),
+    ("403 BigQuery API has not been used in project 1 before or it is disabled.", "API is off"),
+    ("404 Not found: Table p:d.t was not found in location US", "couldn't find a table"),
+    ("400 Syntax error: Unexpected keyword FROM at [1:8]", "couldn't run that query"),
+    ("boom", "query failed"),
+])
+def test_bigquery_errors_in_plain_words(message, needle):
+    from engine.capabilities.data_connectors import bigquery_error_text
+    assert needle in bigquery_error_text(Exception(message))
+
+
+@pytest.mark.skipif(not LIVE_PG, reason="needs ENGINE_TEST_POSTGRES_URL")
+def test_tables_lists_a_real_postgres(client, monkeypatch):
+    import uuid
+    import psycopg
+    import engine.capabilities.data_connectors as dc
+
+    monkeypatch.setattr(dc, "_public_host", lambda host: None)
+    from urllib.parse import urlparse
+    u = urlparse(LIVE_PG)
+    db = "tables_" + uuid.uuid4().hex[:8]
+    admin = psycopg.connect(LIVE_PG, autocommit=True)
+    try:
+        admin.execute(f"CREATE DATABASE {db}")
+        admin.execute("DO $$ BEGIN CREATE ROLE tables_reader LOGIN PASSWORD 'pw-reader'; EXCEPTION WHEN duplicate_object THEN NULL; END $$")
+        with psycopg.connect(LIVE_PG.rsplit("/", 1)[0] + "/" + db, autocommit=True) as c:
+            c.execute('CREATE TABLE orders (id int, "Total Amount" numeric, city text)')
+            c.execute("CREATE SCHEMA sales; CREATE TABLE sales.refunds (id int, at timestamptz)")
+            c.execute("INSERT INTO orders VALUES (1, 9.5, 'Pécs')")
+            c.execute("GRANT USAGE ON SCHEMA sales TO tables_reader; GRANT SELECT ON ALL TABLES IN SCHEMA public, sales TO tables_reader")
+        base = dict(engine="postgresql", host=u.hostname, port=u.port, database=db, ssl_mode="disable")
+        owner = run(client, "connect.tables", user=u.username, password=u.password or "", **base)
+        assert owner["ok"] is True and owner["can_write"] is True
+        names = {(t["schema"], t["name"]): [c["name"] for c in t["columns"]] for t in owner["tables"]}
+        assert names[("public", "orders")] == ["id", "Total Amount", "city"]
+        assert ("sales", "refunds") in names and owner["table_count"] == 2 and owner["truncated"] is False
+        assert "9.5" not in str(owner) and "Pécs" not in str(owner)  # no rows are read
+        reader = run(client, "connect.tables", user="tables_reader", password="pw-reader", **base)
+        assert reader["ok"] is True and reader["can_write"] is False
+        one = run(client, "connect.tables", user="tables_reader", password="pw-reader", max_tables=1, **base)
+        assert len(one["tables"]) == 1 and one["truncated"] is True
+        wrong = run(client, "connect.tables", user="tables_reader", password="wrong", **base)
+        assert (wrong["ok"], wrong["error"], wrong["message"]) == (False, "auth", dc._ERROR_TEXT["auth"])
+        assert "wrong" not in str(wrong["manifest"])
+        missing = run(client, "connect.tables", user="tables_reader", password="pw-reader", **{**base, "database": "nope_" + db})
+        assert missing["error"] == "database"
+    finally:
+        admin.execute(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+        admin.close()
+
+
+@pytest.mark.skipif(not LIVE_PG, reason="needs ENGINE_TEST_POSTGRES_URL")
+def test_pasted_links_connect_to_a_real_postgres(client, monkeypatch):
+    """Links in the shapes people paste: plain, jdbc:, driver suffix, sslmode in the query, no SSL on the server."""
+    from urllib.parse import quote, urlparse
+    import engine.capabilities.data_connectors as dc
+
+    monkeypatch.setattr(dc, "_public_host", lambda host: None)
+    u = urlparse(LIVE_PG)
+    pw = quote(u.password or "", safe="")
+    hp = f"{u.hostname}:{u.port or 5432}"
+    for link in (
+        f"postgresql://{u.username}:{pw}@{hp}/postgres",
+        f"postgres://{u.username}:{pw}@{hp}/postgres?sslmode=prefer",
+        f"postgresql+psycopg2://{u.username}:{pw}@{hp}/postgres",
+        f"jdbc:postgresql://{hp}/postgres?user={u.username}&password={pw}",
+        f"  postgresql://{u.username}:{pw}@{hp.upper()}/postgres  ",
+    ):
+        r = run(client, "connect.tables", url=link)
+        assert r["ok"] is True, (link.replace(pw, "***"), r.get("message"))
+    # sslmode=require works when the server has SSL, and gives the plain SSL message when it doesn't.
+    r = run(client, "connect.tables", url=f"postgresql://{u.username}:{pw}@{hp}/postgres?sslmode=require")
+    assert r["ok"] is True or r["error"] == "ssl"
+    # A link fills the import form too.
+    out = run(client, "connect.sql", url=f"postgresql://{u.username}:{pw}@{hp}/postgres", query="SELECT 1 AS one, 'a' AS two")
+    assert out["dataset"]["rows"] == 1
+
+
+def test_link_without_parts_says_what_is_missing(client):
+    r = client.post("/v2/run/connect.tables", json={"params": {"url": "postgresql://"}, "mode": "sync", "use_cache": False})
+    assert r.status_code in (400, 422)
+    assert "host" in r.text.lower()
