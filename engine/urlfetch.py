@@ -1,7 +1,7 @@
 """Downloading a data file from whatever web address someone pastes.
 
 - Share links become download links: GitHub, Gist, GitLab, Bitbucket, Hugging Face, Google Sheets,
-  Google Drive, Dropbox, OneDrive (personal links through OneDrive's shares API) and SharePoint, Box.
+  Google Drive, Dropbox, OneDrive and SharePoint, Box (through Box's download route for the shared file).
 - Redirects are followed by hand (up to 8), and every hop is checked against private addresses.
 - The format comes from the chosen format, the file name the server sends, the address, the
   content type, and finally the bytes themselves. gzip and zip files are opened. A web page is
@@ -78,33 +78,54 @@ def direct_link(url: str) -> str:
         q2["dl"] = ["1"]
         return urllib.parse.urlunsplit(("https", p.netloc, path, urllib.parse.urlencode(q2, doseq=True), ""))
     if host == "1drv.ms":
-        return onedrive_share(u)
+        return u  # follows its redirect to onedrive.live.com, then gets download=1 there
     if host == "onedrive.live.com":
-        if q.get("redeem"):  # where a 1drv.ms link lands: the share link itself, already encoded
-            return f"https://api.onedrive.com/v1.0/shares/u!{q['redeem'][0].rstrip('=')}/root/content"
         if q.get("resid") and q.get("authkey"):  # older embed and redir links
             return "https://onedrive.live.com/download?" + urllib.parse.urlencode(
                 {"resid": q["resid"][0], "authkey": q["authkey"][0]})
-        if path.startswith("/download"):
-            return urllib.parse.urlunsplit((p.scheme, p.netloc, path, p.query, ""))
-        return onedrive_share(u)
+        if "download" not in q and not path.startswith(("/download", "/_layouts", "/_forms")):
+            sep = "&" if p.query else ""
+            return urllib.parse.urlunsplit((p.scheme, p.netloc, path, p.query + sep + "download=1", ""))
     if host.endswith(".sharepoint.com"):
         if "download" not in q:
             sep = "&" if p.query else ""
             return urllib.parse.urlunsplit((p.scheme, p.netloc, path, p.query + sep + "download=1", ""))
-    if host.endswith("box.com") and "/s/" in path and "/shared/static/" not in path:
-        m = re.match(r"^/s/([A-Za-z0-9]+)", path)
-        if m:
-            return f"https://{p.netloc}/shared/static/{m[1]}"
     return urllib.parse.urlunsplit((p.scheme, p.netloc, path, p.query, ""))
 
 
-def onedrive_share(link: str) -> str:
-    """A personal OneDrive share link as a direct download, through OneDrive's public shares API."""
-    import base64
+SIGN_IN = ("login.live.com", "login.microsoftonline.com", "accounts.google.com", "account.box.com")
 
-    token = base64.urlsafe_b64encode(link.encode()).decode().rstrip("=")
-    return f"https://api.onedrive.com/v1.0/shares/u!{token}/root/content"
+
+def needs_sign_in(url: str) -> bool:
+    """True when a redirect has landed on a sign-in page instead of the file."""
+    p = urllib.parse.urlsplit(url)
+    host, path = (p.hostname or "").lower(), p.path.lower()
+    return host in SIGN_IN or "/_layouts/15/authenticate.aspx" in path or path.startswith("/_forms/") or \
+        (host.endswith("dropbox.com") and path.startswith("/login"))
+
+
+def box_share(url: str) -> str:
+    """The shared name of a Box file link (app.box.com/s/<name>), else ''."""
+    p = urllib.parse.urlsplit(url)
+    m = re.match(r"^/s/([A-Za-z0-9]+)/?$", p.path)
+    return m[1] if m and (p.hostname or "").lower().endswith("box.com") else ""
+
+
+def _box_file(s: requests.Session, url: str) -> str:
+    """Box's own download route for a shared file. Free Box accounts refuse /shared/static/ links,
+    so the file's id is read from the share page and the download goes through Box's download route."""
+    name = box_share(url)
+    host = urllib.parse.urlsplit(url).netloc
+    r = s.get(url, timeout=(10, 30), headers={"User-Agent": UA})
+    page = r.text if r.status_code == 200 else ""
+    r.close()
+    files = set(re.findall(r'"typedID":"(f_\d+)"', page))
+    if '"itemType":"folder"' in page and not files:
+        raise FetchError("That Box link is a folder. Open the file inside it and share that link instead.", 400, "folder")
+    if len(files) != 1:
+        return f"https://{host}/shared/static/{name}"
+    return (f"https://{host}/index.php?rm=box_download_shared_file&shared_name={name}"
+            f"&file_id={files.pop()}")
 
 
 DRIVE_HOSTS = {"dropbox.com": "Dropbox", "onedrive.live.com": "OneDrive", "1drv.ms": "OneDrive",
@@ -144,7 +165,14 @@ def download(url: str, max_bytes: int, check_host: Callable[[str], None], check:
         parts = urllib.parse.urlsplit(current)
         if parts.scheme not in ("http", "https"):
             raise FetchError("Use an http(s) address.")
+        if needs_sign_in(current):
+            drive = drive_name(url) or "The site"
+            raise FetchError(f"{drive} asks for a sign-in to open this file, so it isn't public. Share it with "
+                             "\"anyone with the link\" or download it and upload it here.", 400, "not_public")
         check_host(parts.hostname or "")
+        if box_share(current):
+            current = _box_file(s, current)
+            continue
         r = None
         for attempt in range(3):
             r = s.get(current, stream=True, timeout=(10, 120), allow_redirects=False,
@@ -267,6 +295,9 @@ def html_tables(path: str, url: str = ""):
     except (ValueError, ImportError):
         tables = []
     tables = [t for t in tables if len(t.columns) >= 2 and len(t) >= 1]
+    if not tables and (drive := drive_name(url)) and re.search(r"<title>[^<]*(file deleted|not found)", html[:20000], re.I):
+        raise FetchError(f"{drive} says this file was deleted or isn't there any more. Share a new link to it, "
+                         "or download it and upload it here.", 400, "not_found")
     if not tables and (drive := drive_name(url)):
         raise FetchError(f"{drive} sent its web page instead of the file. Check the file is shared with "
                          "\"anyone with the link\", that it still exists, and that the link is to a file, not a folder. "
